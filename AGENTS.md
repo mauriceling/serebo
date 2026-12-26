@@ -72,6 +72,16 @@ Technical architect / independent reviewer: Colin.
 - Recording mode is validated (`text`/`ftext`/`file`) before any
   database modification; unsupported modes raise `ValueError`.
 
+## Example workflow (SEREBO-EX-01)
+- `examples/anova_demo/anova_demo.py` demonstrates a complete
+  research workflow (context, input hashes, environment, ANOVA
+  results, audit, backup/restore) through the `serebo.py` CLI
+  ONLY: no SEREBO imports, Python API calls or direct database
+  access in the example. Run: `python examples/anova_demo/anova_demo.py`
+  (any cwd). Artefacts land in `examples/anova_demo/output/`
+  (git-ignored) and are never overwritten. Dataset illustrative.
+  Core BB-01..BB-04 code must not be changed for the example.
+
 ## Constraints
 - No commit, push, merge, tag or pull request without Maurice's
   explicit authorisation.
