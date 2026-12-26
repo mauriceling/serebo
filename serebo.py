@@ -462,8 +462,12 @@ def searchFile(filepath, bbpath="serebo_blackbox\\blackbox.sdb"):
 # ERROR - the check could not be performed (missing/invalid database,
 #         missing tables, unreadable records at the database level).
 #
-# Hash construction is unchanged from the original implementation, so
-# existing Black Boxes verify exactly as before.
+# Hash versions (SEREBO-BB-02): version 1 is the original construction,
+# verified exactly as before; version 2 is SHA-256 over length-prefixed,
+# domain-separated fields (see SereboDB.hash_v2). The stored
+# hash_version column selects verification; databases predating the
+# column are read as version 1 without modification. A PASS over
+# version 1 records does not imply version 2 guarantees for them.
 # ---------------------------------------------------------------------------
 
 _GENESIS_PARENT = {"p_ID": 0,
@@ -472,9 +476,26 @@ _GENESIS_PARENT = {"p_ID": 0,
                    "p_hash": "TheWord:OmAhHum"}
 
 
-def _audit_result(check, status, checked, failures, message):
+def _audit_result(check, status, checked, failures, message,
+                  hash_versions=None):
     return {"check": check, "status": status, "checked": checked,
-            "failures": failures, "message": message}
+            "failures": failures, "message": message,
+            "hash_versions": hash_versions or {}}
+
+
+def _version_expr(db, table):
+    """SQL expression for a table's hash_version (1 if column absent)."""
+    columns = [row[1] for row in
+               db.cur.execute("pragma table_info(%s)" % table)]
+    return "hash_version" if "hash_version" in columns else "1"
+
+
+def _count_versions(versions):
+    counts = {}
+    for version in versions:
+        key = str(version)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def _open_audit_db(check, bbpath):
@@ -524,6 +545,10 @@ def _print_audit_result(result):
     for failure in result["failures"]:
         print("  FAIL record %s: %s" % (failure.get("record_id"),
                                         failure.get("reason")))
+    if result.get("hash_versions"):
+        print("  hash versions: %s" % ", ".join(
+            "v%s x %s" % item
+            for item in sorted(result["hash_versions"].items())))
     print("  %s" % result["message"])
 
 
@@ -540,11 +565,7 @@ def _as_text(value):
 
 
 def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """Verify every datalog record hash (read-only).
-
-    Recomputes H(dtstamp || data || description) with the existing hash
-    construction and compares it with the stored hash.
-    """
+    """Verify every datalog record hash (read-only, v1 and v2)."""
     check = "audit_datahash"
     db, error = _open_audit_db(check, bbpath)
     if error:
@@ -552,14 +573,17 @@ def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
         return error
     rows, error = _fetch_all(
         db, check,
-        "select ID, dtstamp, data, description, hash from datalog order by ID")
+        "select ID, dtstamp, data, description, hash, %s "
+        "from datalog order by ID" % _version_expr(db, "datalog"))
     if error:
         db.conn.close()
         _print_audit_result(error)
         return error
     failures = []
+    versions = []
     for row in rows:
-        record_id, dtstamp, data, description, stored = row
+        record_id, dtstamp, data, description, stored, version = row
+        versions.append(version)
         fields = [_as_text(v) for v in (dtstamp, data, description, stored)]
         if any(v is None for v in fields):
             failures.append({"record_id": record_id,
@@ -567,18 +591,29 @@ def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
                                        "non-text field"})
             continue
         dtstamp, data, description, stored = fields
-        computed = db.hash(bytes(dtstamp, "utf-8") + bytes(data, "utf-8")
-                           + bytes(description, "utf-8"))
+        if version == 1:
+            computed = db.hash(bytes(dtstamp, "utf-8")
+                               + bytes(data, "utf-8")
+                               + bytes(description, "utf-8"))
+        elif version == 2:
+            computed = db.datalog_hash_v2(dtstamp, data, description)
+        else:
+            failures.append({"record_id": record_id,
+                             "reason": "unsupported hash version: %r"
+                                       % (version,)})
+            continue
         if computed != stored:
             failures.append({"record_id": record_id,
-                             "reason": "datalog hash mismatch: stored %s, "
-                                       "computed %s" % (stored, computed)})
+                             "reason": "datalog hash mismatch (v%s): "
+                                       "stored %s, computed %s"
+                                       % (version, stored, computed)})
     db.conn.close()
     status = "FAIL" if failures else "PASS"
     result = _audit_result(
         check, status, len(rows), failures,
         "%d datalog record(s) verified, %d failure(s)"
-        % (len(rows), len(failures)))
+        % (len(rows), len(failures)),
+        hash_versions=_count_versions(versions))
     _print_audit_result(result)
     return result
 
@@ -596,14 +631,17 @@ def _reconcile(check, bbpath, compare_hash):
         _print_audit_result(error)
         return error
     datalog_rows, error = _fetch_all(
-        db, check, "select ID, dtstamp, hash from datalog order by ID")
+        db, check,
+        "select ID, dtstamp, hash, %s from datalog order by ID"
+        % _version_expr(db, "datalog"))
     if error:
         db.conn.close()
         _print_audit_result(error)
         return error
     chain_rows, error = _fetch_all(
         db, check,
-        "select c_ID, c_dtstamp, p_ID, data from blockchain order by c_ID")
+        "select c_ID, c_dtstamp, p_ID, data, %s "
+        "from blockchain order by c_ID" % _version_expr(db, "blockchain"))
     db.conn.close()
     if error:
         _print_audit_result(error)
@@ -611,14 +649,25 @@ def _reconcile(check, bbpath, compare_hash):
 
     datalog = {}
     failures = []
-    for record_id, dtstamp, dhash in datalog_rows:
+    versions = []
+    for record_id, dtstamp, dhash, version in datalog_rows:
+        versions.append(version)
+        if version not in (1, 2):
+            failures.append({"record_id": record_id,
+                             "reason": "unsupported datalog hash "
+                                       "version: %r" % (version,)})
         if record_id in datalog:
             failures.append({"record_id": record_id,
                              "reason": "duplicate datalog ID"})
         datalog[record_id] = (dtstamp, dhash)
     chain = {}
     parent_refs = {}
-    for c_id, c_dtstamp, p_id, data in chain_rows:
+    for c_id, c_dtstamp, p_id, data, version in chain_rows:
+        versions.append(version)
+        if version not in (1, 2):
+            failures.append({"record_id": c_id,
+                             "reason": "unsupported blockchain hash "
+                                       "version: %r" % (version,)})
         if c_id in chain:
             failures.append({"record_id": c_id,
                              "reason": "duplicate blockchain ID"})
@@ -659,7 +708,8 @@ def _reconcile(check, bbpath, compare_hash):
     result = _audit_result(
         check, status, checked, failures,
         "%d datalog record(s), %d blockchain record(s), %d failure(s)"
-        % (len(datalog), len(chain), len(failures)))
+        % (len(datalog), len(chain), len(failures)),
+        hash_versions=_count_versions(versions))
     _print_audit_result(result)
     return result
 
@@ -679,11 +729,7 @@ def auditDataBlockchain(bbpath="serebo_blackbox\\blackbox.sdb"):
 
 
 def auditBlockchainHash(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """Verify every block hash (read-only).
-
-    Recomputes H(p_dtstamp || p_randomstring || p_hash || data) with the
-    existing block-hash construction and compares it with c_hash.
-    """
+    """Verify every block hash (read-only, v1 and v2)."""
     check = "audit_blockchainhash"
     db, error = _open_audit_db(check, bbpath)
     if error:
@@ -691,33 +737,50 @@ def auditBlockchainHash(bbpath="serebo_blackbox\\blackbox.sdb"):
         return error
     rows, error = _fetch_all(
         db, check,
-        "select c_ID, p_dtstamp, p_randomstring, p_hash, data, c_hash "
-        "from blockchain order by c_ID")
+        "select c_ID, c_dtstamp, c_randomstring, p_ID, p_dtstamp, "
+        "p_randomstring, p_hash, data, c_hash, %s "
+        "from blockchain order by c_ID" % _version_expr(db, "blockchain"))
     if error:
         db.conn.close()
         _print_audit_result(error)
         return error
     failures = []
+    versions = []
     for row in rows:
         c_id = row[0]
-        fields = [_as_text(v) for v in row[1:]]
+        version = row[9]
+        versions.append(version)
+        fields = [_as_text(v) for v in row[1:9]]
         if any(v is None for v in fields):
             failures.append({"record_id": c_id,
                              "reason": "malformed block: null or "
                                        "non-text field"})
             continue
-        p_dtstamp, p_randomstring, p_hash, data, c_hash = fields
-        hashdata = "".join([p_dtstamp, p_randomstring, p_hash, data])
-        computed = db.hash(bytes(hashdata, "utf-8"))
+        (c_dtstamp, c_randomstring, p_id, p_dtstamp, p_randomstring,
+         p_hash, data, c_hash) = fields
+        if version == 1:
+            hashdata = "".join([p_dtstamp, p_randomstring, p_hash, data])
+            computed = db.hash(bytes(hashdata, "utf-8"))
+        elif version == 2:
+            computed = db.block_hash_v2(c_dtstamp, c_randomstring, p_id,
+                                        p_dtstamp, p_randomstring, p_hash,
+                                        data)
+        else:
+            failures.append({"record_id": c_id,
+                             "reason": "unsupported hash version: %r"
+                                       % (version,)})
+            continue
         if computed != c_hash:
             failures.append({"record_id": c_id,
-                             "reason": "block hash mismatch: stored %s, "
-                                       "computed %s" % (c_hash, computed)})
+                             "reason": "block hash mismatch (v%s): "
+                                       "stored %s, computed %s"
+                                       % (version, c_hash, computed)})
     db.conn.close()
     status = "FAIL" if failures else "PASS"
     result = _audit_result(
         check, status, len(rows), failures,
-        "%d block(s) verified, %d failure(s)" % (len(rows), len(failures)))
+        "%d block(s) verified, %d failure(s)" % (len(rows), len(failures)),
+        hash_versions=_count_versions(versions))
     _print_audit_result(result)
     return result
 
@@ -739,8 +802,8 @@ def auditBlockchainFlow(bbpath="serebo_blackbox\\blackbox.sdb"):
     rows, error = _fetch_all(
         db, check,
         "select c_ID, c_dtstamp, c_randomstring, c_hash, "
-        "p_ID, p_dtstamp, p_randomstring, p_hash "
-        "from blockchain order by c_ID")
+        "p_ID, p_dtstamp, p_randomstring, p_hash, %s "
+        "from blockchain order by c_ID" % _version_expr(db, "blockchain"))
     db.conn.close()
     if error:
         _print_audit_result(error)
@@ -760,7 +823,14 @@ def auditBlockchainFlow(bbpath="serebo_blackbox\\blackbox.sdb"):
                        "c_hash": _as_text(row[3]), "p_ID": row[4],
                        "p_dtstamp": _as_text(row[5]),
                        "p_randomstring": _as_text(row[6]),
-                       "p_hash": _as_text(row[7])})
+                       "p_hash": _as_text(row[7]),
+                       "hash_version": row[8]})
+
+    for block in blocks:
+        if block["hash_version"] not in (1, 2):
+            failures.append({"record_id": block["c_ID"],
+                             "reason": "unsupported hash version: %r"
+                                       % (block["hash_version"],)})
 
     # ID gaps / duplicates in the block sequence.
     ids = [b["c_ID"] for b in blocks]
@@ -817,7 +887,9 @@ def auditBlockchainFlow(bbpath="serebo_blackbox\\blackbox.sdb"):
     status = "FAIL" if failures else "PASS"
     result = _audit_result(
         check, status, len(blocks), failures,
-        "%d block(s) traced, %d failure(s)" % (len(blocks), len(failures)))
+        "%d block(s) traced, %d failure(s)" % (len(blocks), len(failures)),
+        hash_versions=_count_versions(
+            [b["hash_version"] for b in blocks]))
     _print_audit_result(result)
     return result
 
@@ -846,6 +918,10 @@ def auditIntegrity(bbpath="serebo_blackbox\\blackbox.sdb"):
               "failures": [dict(f, check=c["check"])
                            for c in checks for f in c["failures"]],
               "checks": checks,
+              "hash_versions": {k: sum(c["hash_versions"].get(k, 0)
+                                       for c in checks)
+                                for k in {k for c in checks
+                                          for k in c["hash_versions"]}},
               "message": "overall %s: %s"
                          % (overall, ", ".join(
                              "%s=%s" % (c["check"], c["status"])

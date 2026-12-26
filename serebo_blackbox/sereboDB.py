@@ -114,6 +114,51 @@ class SereboDB(object):
              hashlib.blake2s(data).hexdigest()]
         return ':'.join(x)
 
+    # -- Version 2 hash construction (SEREBO-BB-02) ----------------------
+    # Stored format: "v2:sha256:<64 lowercase hex chars>".
+    # Serialization (sufficient for independent reimplementation):
+    #   SHA-256 over the byte sequence:
+    #     b"SEREBO-BB-HASH-V2\x00"                      (domain prefix)
+    #     field(kind)     where kind is "datalog" or "blockchain"
+    #     field(f1) field(f2) ... field(fn)            (in defined order)
+    #   field(x) = len(utf8(x)) as unsigned 64-bit big-endian, followed
+    #   by utf8(x). Length-prefixing makes field boundaries unambiguous.
+    #   Null fields are invalid and raise ValueError; integers are
+    #   encoded as their decimal string. Datalog field order:
+    #   (dtstamp, data, description). Blockchain field order:
+    #   (c_dtstamp, c_randomstring, p_ID, p_dtstamp, p_randomstring,
+    #    p_hash, data_hash). The block's own c_ID is deliberately not
+    #   bound: it is assigned by SQLite autoincrement at insert time,
+    #   so binding it would create an insertion-order dependency and
+    #   could not be computed before insertion. Parent reference (p_ID)
+    #   is bound instead, preserving the existing linkage mechanism.
+    @staticmethod
+    def _v2_field(value):
+        if value is None:
+            raise ValueError('null field in version 2 hash input')
+        raw = str(value).encode('utf-8')
+        return len(raw).to_bytes(8, 'big') + raw
+
+    @classmethod
+    def hash_v2(cls, kind, fields):
+        digest = hashlib.sha256()
+        digest.update(b'SEREBO-BB-HASH-V2\x00')
+        digest.update(cls._v2_field(kind))
+        for value in fields:
+            digest.update(cls._v2_field(value))
+        return 'v2:sha256:' + digest.hexdigest()
+
+    @classmethod
+    def datalog_hash_v2(cls, dtstamp, data, description):
+        return cls.hash_v2('datalog', [dtstamp, data, description])
+
+    @classmethod
+    def block_hash_v2(cls, c_dtstamp, c_randomstring, p_ID, p_dtstamp,
+                      p_randomstring, p_hash, data_hash):
+        return cls.hash_v2('blockchain',
+                           [c_dtstamp, c_randomstring, p_ID, p_dtstamp,
+                            p_randomstring, p_hash, data_hash])
+
     def _createTables(self):
         '''!
         Private method - used by initialization method to generate 
@@ -157,7 +202,8 @@ class SereboDB(object):
             dtstamp text not null,
             hash text not null,
             data blob,
-            description blob not null);'''
+            description blob not null,
+            hash_version integer not null default 1);'''
         sql_datalog_unique = '''
         create unique index if not exists datalog_unique on datalog (
             dtstamp, hash);'''
@@ -172,7 +218,8 @@ class SereboDB(object):
             p_dtstamp text not null,
             p_randomstring text not null,
             p_hash text not null,
-            data text not null);'''
+            data text not null,
+            hash_version integer not null default 1);'''
         # Event log table
         sql_eventlog_create1 = '''
         create table if not exists eventlog (
@@ -204,6 +251,17 @@ class SereboDB(object):
                 self.conn.commit()
             except sqlite3.IntegrityError:
                 pass
+        # Additive migration (SEREBO-BB-02): existing Black Boxes gain a
+        # hash_version column defaulting to 1 (legacy). Historical rows
+        # and hashes are not rewritten or reclassified.
+        for table in ('datalog', 'blockchain'):
+            columns = [row[1] for row in
+                       self.cur.execute('pragma table_info(%s)' % table)]
+            if columns and 'hash_version' not in columns:
+                self.cur.execute(
+                    'alter table %s add column hash_version '
+                    'integer not null default 1' % table)
+                self.conn.commit()
 
     def _insertData1A(self, data, description):
         '''!
@@ -227,9 +285,7 @@ class SereboDB(object):
         else:
             description = str(description) + ':' + \
                           self.randomString(10)
-        DL_hash = self.hash(bytes(dtstamp, 'utf-8') + \
-                            bytes(DL_data, 'utf-8') + \
-                            bytes(description, 'utf-8'))
+        DL_hash = self.datalog_hash_v2(dtstamp, DL_data, description)
         return (dtstamp, DL_data, description, DL_hash)
 
     def _insertData1B(self, data, description):
@@ -249,9 +305,7 @@ class SereboDB(object):
         dtstamp = self.dtStamp()
         DL_data = str(data)
         description = str(description)
-        DL_hash = self.hash(bytes(dtstamp, 'utf-8') + \
-                            bytes(DL_data, 'utf-8') + \
-                            bytes(description, 'utf-8'))
+        DL_hash = self.datalog_hash_v2(dtstamp, DL_data, description)
         return (dtstamp, DL_data, description, DL_hash)
 
     def _insertData2(self, dtstamp, DL_data, description, 
@@ -262,7 +316,7 @@ class SereboDB(object):
         Step 1 into datalog table.
         '''
         sqlstmt = '''insert into datalog (dtstamp, hash, data, 
-            description) values (?,?,?,?)'''
+            description, hash_version) values (?,?,?,?,2)'''
         sqldata = (str(dtstamp), str(DL_hash), str(DL_data), 
                    str(description))
         self.cur.execute(sqlstmt, sqldata)
@@ -303,7 +357,7 @@ class SereboDB(object):
             print('Parent Hash: %s' % p_hash)
         return (p_ID, p_dtstamp, p_randomstring, p_hash)
 
-    def _insertData4(self, p_dtstamp, p_randomstring, p_hash, DL_hash):
+    def _insertData4(self, dtstamp, p_ID, p_dtstamp, p_randomstring, p_hash, DL_hash):
         '''!
         Private method - Step 4 of insert data into SEREBO black box. 
         Called by insertData method. Step 4 (1) generates a hash from 
@@ -313,9 +367,8 @@ class SereboDB(object):
         possibilities) for the current block.
         '''
         BC_rstr = self.randomString(32)
-        hashdata = ''.join([str(p_dtstamp), str(p_randomstring),
-                            str(p_hash), str(DL_hash)])
-        BC_hash = self.hash(bytes(hashdata, 'utf-8'))
+        BC_hash = self.block_hash_v2(dtstamp, BC_rstr, p_ID, p_dtstamp,
+                                     p_randomstring, p_hash, DL_hash)
         return (BC_rstr, BC_hash)
 
     def _insertData5(self, dtstamp, BC_rstr, BC_hash, p_ID,
@@ -331,7 +384,7 @@ class SereboDB(object):
                    str(DL_hash))
         sqlstmt = '''insert into blockchain (c_dtstamp, 
             c_randomstring, c_hash, p_ID, p_dtstamp, p_randomstring, 
-            p_hash, data) values (?,?,?,?,?,?,?,?)'''
+            p_hash, data, hash_version) values (?,?,?,?,?,?,?,?,2)'''
         self.cur.execute(sqlstmt, sqldata)
         if debug:
             print('Step 5: Insert Data into Blockchain (New Block) ...')
@@ -412,7 +465,7 @@ class SereboDB(object):
         (p_ID, p_dtstamp, p_randomstring, p_hash) = \
             self._insertData3(debug)
         # Step 4: Prepare data for blockchain insertion
-        (BC_rstr, BC_hash) = self._insertData4(p_dtstamp, 
+        (BC_rstr, BC_hash) = self._insertData4(dtstamp, p_ID, p_dtstamp,
                                                p_randomstring, 
                                                p_hash, 
                                                DL_hash)
@@ -435,4 +488,5 @@ class SereboDB(object):
                 'ParentRandomString': p_randomstring,
                 'ParentHash': p_hash,
                 'BlockRandomString': BC_rstr,
-                'BlockHash': BC_hash}
+                'BlockHash': BC_hash,
+                'HashVersion': 2}
