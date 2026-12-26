@@ -29,7 +29,7 @@ import time
 from . import sereboDB
 from .sereboDB import SereboDB
 
-def connectDB(bbpath='serebo_blackbox\\blackbox.sdb'):
+def connectDB(bbpath='serebo_blackbox\\blackbox.sdb', read_only=False):
     '''!
     Function to connect to SEREBO database - the recorder box.
 
@@ -38,7 +38,7 @@ def connectDB(bbpath='serebo_blackbox\\blackbox.sdb'):
     @return: SEREBO database object
     '''
     bbpath = os.path.abspath(bbpath)
-    db = SereboDB(bbpath)
+    db = SereboDB(bbpath, read_only=read_only)
     return db
 
 def systemData():

@@ -27,13 +27,14 @@ import os
 import secrets
 import sqlite3
 import string
+from urllib.request import pathname2url
 import time
 
 class SereboDB(object):
     '''!
     Class representing SEREBO database - the recorder black box.
     '''
-    def __init__(self, dbpath):
+    def __init__(self, dbpath, read_only=False):
         '''!
         Initiation method - connects to SEREBO database. If SEREBO 
         database does not exist, this function will create the 
@@ -42,9 +43,18 @@ class SereboDB(object):
         @param bbpath String: Path to SEREBO black box.
         '''
         self.path = dbpath
-        self.conn = sqlite3.connect(self.path)
-        self.cur = self.conn.cursor()
-        self._createTables()
+        self.read_only = read_only
+        if read_only:
+            if not os.path.isfile(self.path):
+                raise FileNotFoundError(
+                    'SEREBO Black Box not found: %s' % self.path)
+            uri = 'file:%s?mode=ro' % pathname2url(os.path.abspath(self.path))
+            self.conn = sqlite3.connect(uri, uri=True)
+            self.cur = self.conn.cursor()
+        else:
+            self.conn = sqlite3.connect(self.path)
+            self.cur = self.conn.cursor()
+            self._createTables()
 
     def dtStamp(self):
         '''!

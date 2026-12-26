@@ -24,6 +24,7 @@ import argparse
 import random
 import os
 import sqlite3
+import sys
 
 import serebo_blackbox as bb
 import serebo_notary_api as notary
@@ -446,213 +447,410 @@ def searchFile(filepath, bbpath="serebo_blackbox\\blackbox.sdb"):
         rdat.append(tempD)
     return rdat
 
-def auditCount(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """!
-    Function to check for equal numbers of records in data log and blockchain in SEREBO Black Box - should have the same number of records. This does not insert a record into SEREBO Black Box.
+# ---------------------------------------------------------------------------
+# Integrity auditing (SEREBO-BB-01)
+#
+# Every audit opens the Black Box read-only, never creates or modifies a
+# database, and returns a structured result:
+#
+#   {"check": <name>, "status": "PASS"|"FAIL"|"ERROR",
+#    "checked": <int>, "failures": [{"record_id": ..., "reason": ...}, ...],
+#    "message": <summary>}
+#
+# PASS  - the check ran to completion and found no inconsistency.
+# FAIL  - the check ran and found one or more inconsistencies (see failures).
+# ERROR - the check could not be performed (missing/invalid database,
+#         missing tables, unreadable records at the database level).
+#
+# Hash construction is unchanged from the original implementation, so
+# existing Black Boxes verify exactly as before.
+# ---------------------------------------------------------------------------
 
-    Usage: 
+_GENESIS_PARENT = {"p_ID": 0,
+                   "p_dtstamp": "0",
+                   "p_randomstring": "GenesisBlock:SEREBO_MauriceHTLing",
+                   "p_hash": "TheWord:OmAhHum"}
 
-        python serebo.py audit_count --bbpath=<path to SEREBO black box>
 
-    For example:
+def _audit_result(check, status, checked, failures, message):
+    return {"check": check, "status": status, "checked": checked,
+            "failures": failures, "message": message}
 
-        python serebo.py audit_count --bbpath="serebo_blackbox\\blackbox.sdb"
 
-    @param bbpath String: Path to SEREBO black box. Default = 
-    "serebo_blackbox\\blackbox.sdb".
+def _open_audit_db(check, bbpath):
+    """Open a Black Box read-only for auditing.
+
+    Returns (db, None) on success or (None, error_result) when the path is
+    missing/invalid or the required tables are absent. Never creates a
+    database or modifies an existing one.
     """
-    db = bb.connectDB(bbpath)
-    sqlstmtA = "select ID, dtstamp from datalog"
-    sqlresultA = {}
-    for row in db.cur.execute(sqlstmtA):
-        sqlresultA[row[0]] = row[1]
-    sqlstmtB = "select c_ID, c_dtstamp from blockchain"
-    sqlresultB = {}
-    for row in db.cur.execute(sqlstmtB):
-        sqlresultB[row[0]] = row[1]
+    try:
+        db = bb.connectDB(bbpath, read_only=True)
+    except (FileNotFoundError, sqlite3.Error, OSError) as exc:
+        return None, _audit_result(
+            check, "ERROR", 0, [],
+            "Cannot open Black Box read-only at %s: %s" % (bbpath, exc))
+    try:
+        tables = {row[0] for row in db.cur.execute(
+            "select name from sqlite_master where type='table'")}
+    except sqlite3.Error as exc:
+        db.conn.close()
+        return None, _audit_result(
+            check, "ERROR", 0, [],
+            "Cannot read Black Box at %s: %s" % (bbpath, exc))
+    missing = {"datalog", "blockchain"} - tables
+    if missing:
+        db.conn.close()
+        return None, _audit_result(
+            check, "ERROR", 0, [],
+            "Not a SEREBO Black Box (missing table(s): %s): %s"
+            % (", ".join(sorted(missing)), bbpath))
+    return db, None
+
+
+def _fetch_all(db, check, sqlstmt):
+    """Run a read-only query; return (rows, None) or (None, error_result)."""
+    try:
+        return [row for row in db.cur.execute(sqlstmt)], None
+    except sqlite3.Error as exc:
+        return None, _audit_result(
+            check, "ERROR", 0, [], "Database read failed: %s" % exc)
+
+
+def _print_audit_result(result):
     print("")
-    print("Audit SEREBO Black Box Data Count ...")
-    print("")
-    if len(sqlresultA) == len(sqlresultB):
-        for k in sqlresultA:
-            if sqlresultA[k] != sqlresultB[k]:
-                print("Date time stamp mismatch")
-                print("Datalog record number %s" % str(k))
-                print("Datalog date time stamp: %s" % \
-                    str(sqlresultA[k]))
-                print("Blockchain date time stamp: %s" % \
-                    str(sqlresultB[k]))
-            else:
-                print("Date time stamp match - Record %s" % str(k))
-        print("Number of records in datalog matches the number of records in blockchain")
-    else:
-        if len(sqlresultA) > len(sqlresultB):
-            print("Number of records in datalog MORE than the number of records in blockchain")
-        elif len(sqlresultA) < len(sqlresultB):
-            print("Number of records in datalog LESS than the number of records in blockchain")
-    return {}
+    print("%s: %s (checked %s)" % (result["check"], result["status"],
+                                   result["checked"]))
+    for failure in result["failures"]:
+        print("  FAIL record %s: %s" % (failure.get("record_id"),
+                                        failure.get("reason")))
+    print("  %s" % result["message"])
+
+
+def _as_text(value):
+    """Return value as text, or None if it cannot be represented as text."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return str(value)
+
 
 def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """!
-    Function to check for accuracy of hash generations in data log within SEREBO Black Box - recorded hash in data log and computed hash should be identical. This does not insert a record into SEREBO Black Box.
+    """Verify every datalog record hash (read-only).
 
-    Usage: 
-
-        python serebo.py audit_datahash --bbpath=<path to SEREBO black box>
-
-    For example:
-
-        python serebo.py audit_datahash --bbpath="serebo_blackbox\\blackbox.sdb"
-
-    @param bbpath String: Path to SEREBO black box. Default = 
-    "serebo_blackbox\\blackbox.sdb".
+    Recomputes H(dtstamp || data || description) with the existing hash
+    construction and compares it with the stored hash.
     """
-    db = bb.connectDB(bbpath)
-    sqlstmt = """select ID, dtstamp, data, description, hash from datalog"""
-    print("")
-    print("Audit SEREBO Black Box Data Log Records ...")
-    print("")
-    for row in db.cur.execute(sqlstmt):
-        ID = str(row[0])
-        dtstamp = str(row[1])
-        data = str(row[2])
-        description = str(row[3])
-        rHash = str(row[4])
-        dhash = bytes(dtstamp, "utf-8") + bytes(data, "utf-8") + bytes(description, "utf-8")
-        tHash = db.hash(dhash)
-        if tHash == rHash:
-            print("Verified record %s in data log" % ID)
-        else:
-            print("ERROR in record %s in data log" % ID)
-            print("Hash in record: %s" % rHash)
-            print("Computed hash: %s" % tHash)
-    return {}
+    check = "audit_datahash"
+    db, error = _open_audit_db(check, bbpath)
+    if error:
+        _print_audit_result(error)
+        return error
+    rows, error = _fetch_all(
+        db, check,
+        "select ID, dtstamp, data, description, hash from datalog order by ID")
+    if error:
+        db.conn.close()
+        _print_audit_result(error)
+        return error
+    failures = []
+    for row in rows:
+        record_id, dtstamp, data, description, stored = row
+        fields = [_as_text(v) for v in (dtstamp, data, description, stored)]
+        if any(v is None for v in fields):
+            failures.append({"record_id": record_id,
+                             "reason": "malformed record: null or "
+                                       "non-text field"})
+            continue
+        dtstamp, data, description, stored = fields
+        computed = db.hash(bytes(dtstamp, "utf-8") + bytes(data, "utf-8")
+                           + bytes(description, "utf-8"))
+        if computed != stored:
+            failures.append({"record_id": record_id,
+                             "reason": "datalog hash mismatch: stored %s, "
+                                       "computed %s" % (stored, computed)})
+    db.conn.close()
+    status = "FAIL" if failures else "PASS"
+    result = _audit_result(
+        check, status, len(rows), failures,
+        "%d datalog record(s) verified, %d failure(s)"
+        % (len(rows), len(failures)))
+    _print_audit_result(result)
+    return result
+
+
+def _reconcile(check, bbpath, compare_hash):
+    """Reconcile datalog against blockchain by record ID (read-only).
+
+    Detects missing/unmatched IDs on either side, timestamp mismatches,
+    duplicate parent references, and (when compare_hash) mismatches
+    between datalog.hash and blockchain.data. No inner join is used, so
+    unmatched records are reported rather than silently excluded.
+    """
+    db, error = _open_audit_db(check, bbpath)
+    if error:
+        _print_audit_result(error)
+        return error
+    datalog_rows, error = _fetch_all(
+        db, check, "select ID, dtstamp, hash from datalog order by ID")
+    if error:
+        db.conn.close()
+        _print_audit_result(error)
+        return error
+    chain_rows, error = _fetch_all(
+        db, check,
+        "select c_ID, c_dtstamp, p_ID, data from blockchain order by c_ID")
+    db.conn.close()
+    if error:
+        _print_audit_result(error)
+        return error
+
+    datalog = {}
+    failures = []
+    for record_id, dtstamp, dhash in datalog_rows:
+        if record_id in datalog:
+            failures.append({"record_id": record_id,
+                             "reason": "duplicate datalog ID"})
+        datalog[record_id] = (dtstamp, dhash)
+    chain = {}
+    parent_refs = {}
+    for c_id, c_dtstamp, p_id, data in chain_rows:
+        if c_id in chain:
+            failures.append({"record_id": c_id,
+                             "reason": "duplicate blockchain ID"})
+        chain[c_id] = (c_dtstamp, p_id, data)
+        parent_refs.setdefault(p_id, []).append(c_id)
+
+    for record_id in sorted(set(datalog) - set(chain)):
+        failures.append({"record_id": record_id,
+                         "reason": "datalog record has no corresponding "
+                                   "blockchain record"})
+    for record_id in sorted(set(chain) - set(datalog)):
+        failures.append({"record_id": record_id,
+                         "reason": "blockchain record has no corresponding "
+                                   "datalog record"})
+    for record_id in sorted(set(datalog) & set(chain)):
+        d_dtstamp, d_hash = datalog[record_id]
+        c_dtstamp, _p_id, c_data = chain[record_id]
+        if _as_text(d_dtstamp) != _as_text(c_dtstamp):
+            failures.append({"record_id": record_id,
+                             "reason": "timestamp mismatch: datalog %s, "
+                                       "blockchain %s"
+                                       % (d_dtstamp, c_dtstamp)})
+        if compare_hash and _as_text(d_hash) != _as_text(c_data):
+            failures.append({"record_id": record_id,
+                             "reason": "hash mismatch: datalog hash %s, "
+                                       "blockchain data %s"
+                                       % (d_hash, c_data)})
+    for p_id, children in sorted(parent_refs.items(),
+                                 key=lambda item: str(item[0])):
+        if len(children) > 1:
+            failures.append({"record_id": p_id,
+                             "reason": "duplicate parent reference: blocks "
+                                       "%s all reference parent %s"
+                                       % (children, p_id)})
+
+    checked = max(len(datalog), len(chain))
+    status = "FAIL" if failures else "PASS"
+    result = _audit_result(
+        check, status, checked, failures,
+        "%d datalog record(s), %d blockchain record(s), %d failure(s)"
+        % (len(datalog), len(chain), len(failures)))
+    _print_audit_result(result)
+    return result
+
+
+def auditCount(bbpath="serebo_blackbox\\blackbox.sdb"):
+    """Reconcile datalog/blockchain IDs and timestamps (read-only).
+
+    Equal counts alone are not success: ID sets and per-record timestamps
+    must match exactly.
+    """
+    return _reconcile("audit_count", bbpath, compare_hash=False)
+
 
 def auditDataBlockchain(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """!
-    Function to check for accuracy in data log and blockchain mapping in SEREBO Black Box - recorded hash in data log and data in 
-    blockchain should be identical. This does not insert a record into SEREBO Black Box.
+    """Reconcile datalog/blockchain mapping including hashes (read-only)."""
+    return _reconcile("audit_data_blockchain", bbpath, compare_hash=True)
 
-    Usage: 
-
-        python serebo.py audit_data_blockchain --bbpath=<path to SEREBO black box>
-
-    For example:
-
-        python serebo.py audit_data_blockchain --bbpath="serebo_blackbox\\blackbox.sdb"
-
-    @param bbpath String: Path to SEREBO black box. Default = "serebo_blackbox\\blackbox.sdb".
-    """
-    db = bb.connectDB(bbpath)
-    sqlstmt = """select datalog.ID, datalog.dtstamp, datalog.hash, blockchain.c_dtstamp, blockchain.data from datalog inner join blockchain where datalog.ID=blockchain.c_ID and datalog.dtstamp=blockchain.c_dtstamp"""
-    print("")
-    print("Audit SEREBO Black Box - Accuracy in Data Log to Blockchain Mapping...")
-    print("")
-    for row in db.cur.execute(sqlstmt):
-        dID = str(row[0])
-        ddtstamp = str(row[1])
-        dhash = str(row[2])
-        bdtstamp = str(row[3])
-        bhash = str(row[4])
-        if dhash == bhash:
-            print("Verified record %s mapping" % dID)
-        else:
-            print("ERROR in record %s mapping" % dID)
-            print("Hash in Data Log: %s" % dHash)
-            print("Data in Blockchain: %s" % bHash)
-    return {}
 
 def auditBlockchainHash(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """!
-    Function to check for accuracy in blockchain hash generation within SEREBO Black Box - recorded hash in blockchain and computed hash should be identical. This does not insert a record into SEREBO Black Box.
+    """Verify every block hash (read-only).
 
-    Usage: 
-
-        python serebo.py audit_blockchainhash --bbpath=<path to SEREBO black box>
-
-    For example:
-
-        python serebo.py audit_blockchainhash --bbpath="serebo_blackbox\\blackbox.sdb"
-
-    @param bbpath String: Path to SEREBO black box. Default = "serebo_blackbox\\blackbox.sdb".
+    Recomputes H(p_dtstamp || p_randomstring || p_hash || data) with the
+    existing block-hash construction and compares it with c_hash.
     """
-    db = bb.connectDB(bbpath)
-    sqlstmt = """select c_ID, p_dtstamp, p_randomstring, p_hash, data, c_hash from blockchain"""
-    print("")
-    print("Audit SEREBO Black Box Blockchain hashes ...")
-    print("")
-    for row in db.cur.execute(sqlstmt):
-        ID = str(row[0])
-        p_dtstamp = str(row[1])
-        p_randomstring = str(row[2])
-        p_hash = str(row[3])
-        data = str(row[4])
-        c_hash = str(row[5])
-        dhash = "".join([str(p_dtstamp), str(p_randomstring), str(p_hash), str(data)])
-        dhash = bytes(dhash, "utf-8")
-        tHash = db.hash(dhash)
-        if tHash == c_hash:
-            print("Verified record %s in Blockchain" % ID)
-        else:
-            print("ERROR in record %s in Blockchain" % ID)
-            print("Hash in record: %s" % c_hash)
-            print("Computed hash: %s" % tHash)
-    return {}
+    check = "audit_blockchainhash"
+    db, error = _open_audit_db(check, bbpath)
+    if error:
+        _print_audit_result(error)
+        return error
+    rows, error = _fetch_all(
+        db, check,
+        "select c_ID, p_dtstamp, p_randomstring, p_hash, data, c_hash "
+        "from blockchain order by c_ID")
+    if error:
+        db.conn.close()
+        _print_audit_result(error)
+        return error
+    failures = []
+    for row in rows:
+        c_id = row[0]
+        fields = [_as_text(v) for v in row[1:]]
+        if any(v is None for v in fields):
+            failures.append({"record_id": c_id,
+                             "reason": "malformed block: null or "
+                                       "non-text field"})
+            continue
+        p_dtstamp, p_randomstring, p_hash, data, c_hash = fields
+        hashdata = "".join([p_dtstamp, p_randomstring, p_hash, data])
+        computed = db.hash(bytes(hashdata, "utf-8"))
+        if computed != c_hash:
+            failures.append({"record_id": c_id,
+                             "reason": "block hash mismatch: stored %s, "
+                                       "computed %s" % (c_hash, computed)})
+    db.conn.close()
+    status = "FAIL" if failures else "PASS"
+    result = _audit_result(
+        check, status, len(rows), failures,
+        "%d block(s) verified, %d failure(s)" % (len(rows), len(failures)))
+    _print_audit_result(result)
+    return result
+
 
 def auditBlockchainFlow(bbpath="serebo_blackbox\\blackbox.sdb"):
-    """!
-    Function to trace the decendancy of blockchain records (also known as blocks) within SEREBO Black Box - decandency from first block should be traceable to the last / latest block. This does not insert a record into SEREBO Black Box.
+    """Verify parent-chain linkage (read-only).
 
-    Usage: 
-
-        python serebo.py audit_blockchainflow --bbpath=<path to SEREBO black box>
-
-    For example:
-
-        python serebo.py audit_blockchainflow --bbpath="serebo_blackbox\\blackbox.sdb"
-
-    @param bbpath String: Path to SEREBO black box. Default = "serebo_blackbox\\blackbox.sdb".
+    The first block must carry the expected genesis parent information;
+    every subsequent block (including the final block) must reference the
+    preceding block's ID, timestamp, random string and hash. ID gaps and
+    duplicate parent references are reported. IDs are read in order and
+    are not assumed contiguous for linkage purposes.
     """
-    db = bb.connectDB(bbpath)
-    sqlstmt = """select max(c_ID) from blockchain"""
+    check = "audit_blockchainflow"
+    db, error = _open_audit_db(check, bbpath)
+    if error:
+        _print_audit_result(error)
+        return error
+    rows, error = _fetch_all(
+        db, check,
+        "select c_ID, c_dtstamp, c_randomstring, c_hash, "
+        "p_ID, p_dtstamp, p_randomstring, p_hash "
+        "from blockchain order by c_ID")
+    db.conn.close()
+    if error:
+        _print_audit_result(error)
+        return error
+
+    failures = []
+    if not rows:
+        result = _audit_result(check, "PASS", 0, [],
+                               "empty blockchain: no blocks to verify")
+        _print_audit_result(result)
+        return result
+
+    blocks = []
+    for row in rows:
+        blocks.append({"c_ID": row[0], "c_dtstamp": _as_text(row[1]),
+                       "c_randomstring": _as_text(row[2]),
+                       "c_hash": _as_text(row[3]), "p_ID": row[4],
+                       "p_dtstamp": _as_text(row[5]),
+                       "p_randomstring": _as_text(row[6]),
+                       "p_hash": _as_text(row[7])})
+
+    # ID gaps / duplicates in the block sequence.
+    ids = [b["c_ID"] for b in blocks]
+    for previous, current in zip(ids, ids[1:]):
+        if current == previous:
+            failures.append({"record_id": current,
+                             "reason": "duplicate block ID"})
+        elif isinstance(previous, int) and isinstance(current, int) \
+                and current > previous + 1:
+            failures.append({"record_id": current,
+                             "reason": "missing block ID(s) %s between "
+                                       "blocks %s and %s"
+                                       % (list(range(previous + 1, current)),
+                                          previous, current)})
+
+    # Genesis block parent information.
+    first = blocks[0]
+    for field, expected in _GENESIS_PARENT.items():
+        actual = first[field]
+        if _as_text(actual) != _as_text(expected):
+            failures.append({"record_id": first["c_ID"],
+                             "reason": "genesis block %s mismatch: "
+                                       "expected %s, found %s"
+                                       % (field, expected, actual)})
+
+    # Parent linkage for every subsequent block, final block included.
+    parent_refs = {}
+    for block in blocks:
+        parent_refs.setdefault(block["p_ID"], []).append(block["c_ID"])
+    for p_id, children in parent_refs.items():
+        if len(children) > 1:
+            failures.append({"record_id": p_id,
+                             "reason": "duplicate parent reference: blocks "
+                                       "%s all reference parent %s"
+                                       % (children, p_id)})
+    for previous, current in zip(blocks, blocks[1:]):
+        expectations = {"p_ID": previous["c_ID"],
+                        "p_dtstamp": previous["c_dtstamp"],
+                        "p_randomstring": previous["c_randomstring"],
+                        "p_hash": previous["c_hash"]}
+        for field, expected in expectations.items():
+            actual = current[field]
+            if _as_text(actual) != _as_text(expected):
+                failures.append({"record_id": current["c_ID"],
+                                 "reason": "broken parent link: %s is %s, "
+                                           "preceding block %s has %s"
+                                           % (field, actual,
+                                              previous["c_ID"], expected)})
+
+    status = "FAIL" if failures else "PASS"
+    result = _audit_result(
+        check, status, len(blocks), failures,
+        "%d block(s) traced, %d failure(s)" % (len(blocks), len(failures)))
+    _print_audit_result(result)
+    return result
+
+
+def auditIntegrity(bbpath="serebo_blackbox\\blackbox.sdb"):
+    """Unified read-only integrity audit.
+
+    Runs datalog hash verification, datalog-to-blockchain reconciliation,
+    blockchain hash verification and parent-chain verification. Overall
+    status is ERROR if any check errors, else FAIL if any check fails,
+    else PASS. A failed or incomplete check can never yield PASS.
+    """
+    checks = [auditDatahash(bbpath),
+              auditDataBlockchain(bbpath),
+              auditBlockchainHash(bbpath),
+              auditBlockchainFlow(bbpath)]
+    statuses = [c["status"] for c in checks]
+    if "ERROR" in statuses:
+        overall = "ERROR"
+    elif "FAIL" in statuses:
+        overall = "FAIL"
+    else:
+        overall = "PASS"
+    result = {"check": "audit_integrity", "status": overall,
+              "checked": sum(c["checked"] for c in checks),
+              "failures": [dict(f, check=c["check"])
+                           for c in checks for f in c["failures"]],
+              "checks": checks,
+              "message": "overall %s: %s"
+                         % (overall, ", ".join(
+                             "%s=%s" % (c["check"], c["status"])
+                             for c in checks))}
     print("")
-    print("Trace SEREBO Black Box Blockchain's block decendancy ...")
-    print("")
-    maxID = [row for row in db.cur.execute(sqlstmt)][0][0]
-    maxID = int(maxID)
-    for i in range(1, maxID, 1):
-        # Get parent data from parent block
-        sqlstmt = """select c_ID, c_dtstamp, c_randomstring, c_hash from blockchain where c_ID=%s""" % str(i)
-        #print(sqlstmt)
-        p_data = [row for row in db.cur.execute(sqlstmt)][0]
-        pc_ID = str(p_data[0])
-        pc_dtstamp = str(p_data[1])
-        pc_randomstring = str(p_data[2])
-        pc_hash = str(p_data[3])
-        # Get parent data from current / child block
-        sqlstmt = """select p_ID, p_dtstamp, p_randomstring, p_hash from blockchain where c_ID=%s""" % str(i+1)
-        #print(sqlstmt)
-        c_data = [row for row in db.cur.execute(sqlstmt)][0]
-        p_ID = str(c_data[0])
-        p_dtstamp = str(c_data[1])
-        p_randomstring = str(c_data[2])
-        p_hash = str(c_data[3])
-        # Compare parental block record and parent data in current record
-        if (p_ID == pc_ID) and \
-            (p_dtstamp == pc_dtstamp) and \
-            (p_randomstring == pc_randomstring) and \
-            (p_hash == pc_hash):
-            print("Verified - Record %s was used as parent record in record %s" % (str(i), str(i+1)))
-        else:
-            print("ERROR in record %s" % str(i+1))
-            print("Parent ID in record %s: %s" % (str(i+1), str(i)))
-            print("Parent date time stamp in record %s: %s" % (str(i+1), p_dtstamp))
-            print("Actual date time stamp in record %s: %s" % (str(i), pc_dtstamp))
-            print("Parent random string in record %s: %s" % (str(i+1), p_randomstring))
-            print("Actual random string in record %s: %s" % (str(i), pc_randomstring))
-            print("Parent hash in record %s: %s" % (str(i+1), p_hash))
-            print("Actual hash in record %s: %s" % (str(i), pc_hash))
-    return {}
+    print("audit_integrity: %s" % overall)
+    print("  %s" % result["message"])
+    return result
+
 
 def NTPSign(bbpath="serebo_blackbox\\blackbox.sdb"):
     """!
@@ -903,6 +1101,7 @@ if __name__ == "__main__":
     elif args.command.lower() == "audit_count": result = auditCount(args.bbpath)
     elif args.command.lower() == "audit_data_blockchain": result = auditDataBlockchain(args.bbpath)
     elif args.command.lower() == "audit_datahash": result = auditDatahash(args.bbpath)
+    elif args.command.lower() == "audit_integrity": result = auditIntegrity(args.bbpath)
     elif args.command.lower() == "backup": result = backup(args.filepath, args.bbpath)
     elif args.command.lower() == "checkhash": result = checkHash(args.filepath, args.bbpath)
     elif args.command.lower() == "dump": result = dump(args.dumpfolder, args.prefix, args.bbpath)
@@ -933,6 +1132,8 @@ if __name__ == "__main__":
                     "--mode": args.mode}
 
     # Results Display
+    if isinstance(result, dict) and result.get("check", "").startswith("audit_"):
+        sys.exit(0 if result.get("status") == "PASS" else 1)
     for key in result: 
         try:
             print("%s: %s" % (str(key), str(result[key])))
