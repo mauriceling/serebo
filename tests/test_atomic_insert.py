@@ -146,6 +146,102 @@ class AtomicInsertTest(unittest.TestCase):
                          "PASS")
         self.db = bb.connectDB(self.bbpath)  # for tearDown
 
+    # BB-04-C01-02: failure after partial writes within compound stages
+    def test_partial_stage_rollback(self):
+        # executemany is the second write in _insertData2 (digests),
+        # _insertData5 (digests) and _insertData6 (datamap); failing the
+        # nth executemany leaves earlier SQL writes to be rolled back.
+        for fail_at in (1, 2, 3):
+            with self.subTest(fail_at_executemany=fail_at):
+                before = counts(self.bbpath)
+                real_cur = self.db.cur
+                state = {"n": 0}
+
+                class CursorProxy:
+                    def __getattr__(self, name):
+                        return getattr(real_cur, name)
+
+                    def executemany(self, sql, rows):
+                        state["n"] += 1
+                        if state["n"] == fail_at:
+                            raise RuntimeError("partial-stage failure")
+                        return real_cur.executemany(sql, rows)
+
+                self.db.cur = CursorProxy()
+                try:
+                    with self.assertRaises(RuntimeError):
+                        self.db.insertData("doomed", "partial stage")
+                finally:
+                    self.db.cur = real_cur
+                self.assertFalse(self.db.conn.in_transaction)
+                self.assertEqual(counts(self.bbpath), before)
+                bb.insertText(self.db, "recovery", "partial stage")
+                self.assertEqual(
+                    serebo.auditIntegrity(self.bbpath)["status"], "PASS")
+
+    # BB-04-C01-01: transaction completion failures
+    def test_commit_failure_rolls_back(self):
+        before = counts(self.bbpath)
+        real_conn = self.db.conn
+
+        class ConnProxy:
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+            def commit(self):
+                raise RuntimeError("simulated commit failure")
+
+        self.db.conn = ConnProxy()
+        try:
+            with self.assertRaises(RuntimeError):
+                self.db.insertData("doomed", "commit failure")
+        finally:
+            self.db.conn = real_conn
+        self.assertFalse(real_conn.in_transaction)
+        self.assertEqual(counts(self.bbpath), before)
+        bb.insertText(self.db, "recovery", "commit failure")
+        self.assertEqual(serebo.auditIntegrity(self.bbpath)["status"],
+                         "PASS")
+
+    def test_savepoint_release_failure_rolls_back_recording_only(self):
+        self.db.cur.execute("begin immediate")
+        self.db.cur.execute(
+            "insert into systemdata (dtstamp, key, value) "
+            "values ('t', 'caller', 'kept')")
+        before = counts(self.bbpath)
+        real_cur = self.db.cur
+        state = {"failed": False}
+
+        class CursorProxy:
+            def __getattr__(self, name):
+                return getattr(real_cur, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith("release savepoint") \
+                        and not state["failed"]:
+                    state["failed"] = True
+                    raise RuntimeError("simulated release failure")
+                return real_cur.execute(sql, *args)
+
+        self.db.cur = CursorProxy()
+        try:
+            with self.assertRaises(RuntimeError):
+                self.db.insertData("doomed", "release failure")
+        finally:
+            self.db.cur = real_cur
+        # Caller transaction still active, recording rolled back.
+        self.assertTrue(self.db.conn.in_transaction)
+        self.assertEqual(counts(self.bbpath), before)
+        bb.insertText(self.db, "inside caller txn", "release recovery")
+        self.db.conn.commit()
+        conn = sqlite3.connect(self.bbpath)
+        self.assertEqual(conn.execute(
+            "select value from systemdata where key='caller'"
+        ).fetchone()[0], "kept")
+        conn.close()
+        self.assertEqual(serebo.auditIntegrity(self.bbpath)["status"],
+                         "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

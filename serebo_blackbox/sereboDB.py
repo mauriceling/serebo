@@ -532,20 +532,30 @@ class SereboDB(object):
             # Step 6: Insert event into eventlog (+ datamap)
             self._insertData6(dtstamp, description,
                               DL_hash, p_hash, BC_hash)
+            # Step 7: Commit (owned) or release savepoint
+            # (caller-owned), inside the failure handler (BB-04-C01):
+            # a completion failure must not leave a partial recording
+            # or an active transaction/savepoint behind.
+            if own_transaction:
+                self.conn.commit()
+            else:
+                self.cur.execute('release savepoint serebo_insert')
         except BaseException:
             # Roll back every write of this recording; a failed
             # operation can never be committed accidentally later.
-            if own_transaction:
-                self.conn.rollback()
-            else:
-                self.cur.execute('rollback to savepoint serebo_insert')
-                self.cur.execute('release savepoint serebo_insert')
+            # Cleanup is best-effort and never replaces the original
+            # exception.
+            try:
+                if own_transaction:
+                    if self.conn.in_transaction:
+                        self.conn.rollback()
+                else:
+                    self.cur.execute(
+                        'rollback to savepoint serebo_insert')
+                    self.cur.execute('release savepoint serebo_insert')
+            except Exception:
+                pass
             raise
-        # Step 7: Commit (owned) or release savepoint (caller-owned)
-        if own_transaction:
-            self.conn.commit()
-        else:
-            self.cur.execute('release savepoint serebo_insert')
         # Step 8: Return data
         return {'DateTimeStamp': dtstamp,
                 'Data': data,
