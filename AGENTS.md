@@ -54,6 +54,24 @@ Technical architect / independent reviewer: Colin.
   SQLite-valid but tampered backup fails, is not published at the
   destination, and is never reported as successfully restored.
 
+## Atomic recording and concurrency (SEREBO-BB-04)
+- One recording (`insertData`) is one transaction across datalog,
+  blockchain, hash_digests, eventlog and eventlog_datamap. Failure at
+  any stage rolls back all of it; a failed recording can never be
+  committed accidentally afterwards. Exceptions propagate.
+- Owned path (no caller transaction): `BEGIN IMMEDIATE` takes the
+  write lock before the parent block is read, serialising concurrent
+  writers so every block references the actual preceding block — no
+  forks. Writable connections use a 30s busy timeout; a lock that
+  still cannot be acquired raises `sqlite3.OperationalError`, never a
+  silent discard.
+- Caller-transaction path: a savepoint scopes rollback/release to
+  this recording only; the caller's transaction is never committed
+  or rolled back by `insertData`. Parent-read safety then rests on
+  the caller's lock.
+- Recording mode is validated (`text`/`ftext`/`file`) before any
+  database modification; unsupported modes raise `ValueError`.
+
 ## Constraints
 - No commit, push, merge, tag or pull request without Maurice's
   explicit authorisation.

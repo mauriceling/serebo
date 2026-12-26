@@ -52,8 +52,13 @@ class SereboDB(object):
             self.conn = sqlite3.connect(uri, uri=True)
             self.cur = self.conn.cursor()
         else:
-            self.conn = sqlite3.connect(self.path)
+            self.conn = sqlite3.connect(self.path, timeout=30.0)
             self.cur = self.conn.cursor()
+            # Competing writers queue for the write lock (BB-04) instead
+            # of failing immediately; a lock that still cannot be
+            # acquired raises sqlite3.OperationalError, never a silent
+            # discard.
+            self.cur.execute('pragma busy_timeout = 30000')
             self._createTables()
 
     def dtStamp(self):
@@ -485,36 +490,62 @@ class SereboDB(object):
         @param debug Boolean: Flag to print out debugging statements.
         @return: Dictionary of data generated from this event.
         '''
-        # Step 1: Preparing data
-        if mode.lower() == 'text':
-            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
-                self._insertData1A(data, description)
-        elif mode.lower() == 'file':
-            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
-                self._insertData1B(data, description)
-        elif mode.lower() == 'ftext':
-            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
-                self._insertData1B(data, description)
-        # Step 2: Insert data into datalog
-        self._insertData2(dtstamp, DL_data, description, 
-                          DL_hash, DL_digests, debug)
-        # Step 3: Get latest block in blockchain
-        (p_ID, p_dtstamp, p_randomstring, p_hash) = \
-            self._insertData3(debug)
-        # Step 4: Prepare data for blockchain insertion
-        (BC_rstr, BC_hash, BC_digests) = self._insertData4(dtstamp, p_ID, p_dtstamp,
-                                               p_randomstring, 
-                                               p_hash, 
-                                               DL_hash)
-        # Step 5: Insert data into blockchain
-        self._insertData5(dtstamp, BC_rstr, BC_hash, BC_digests, p_ID,
-                          p_dtstamp, p_randomstring, p_hash, 
-                          DL_hash, debug)
-        # Step 6: Insert event into eventlog
-        self._insertData6(dtstamp, description, 
-                          DL_hash, p_hash, BC_hash)
-        # Step 7: Commit 
-        self.conn.commit()
+        # Validate mode before any database modification (BB-04-03).
+        if not isinstance(mode, str) or mode.lower() not in \
+                ('text', 'ftext', 'file'):
+            raise ValueError(
+                "unsupported recording mode: %r (expected 'text', "
+                "'ftext' or 'file')" % (mode,))
+        # Atomic recording transaction (BB-04-01/02). Owned path:
+        # BEGIN IMMEDIATE takes the write lock before the parent block
+        # is read, serialising concurrent writers so every block
+        # references the actual preceding block. Caller-transaction
+        # path: a savepoint gives rollback of this recording only,
+        # without committing or rolling back the caller's transaction
+        # (parent-read safety then rests on the caller's lock).
+        own_transaction = not self.conn.in_transaction
+        if own_transaction:
+            self.cur.execute('begin immediate')
+        else:
+            self.cur.execute('savepoint serebo_insert')
+        try:
+            # Step 1: Preparing data
+            if mode.lower() == 'text':
+                (dtstamp, DL_data, description, DL_hash, DL_digests) = \
+                    self._insertData1A(data, description)
+            else:  # 'file' or 'ftext'
+                (dtstamp, DL_data, description, DL_hash, DL_digests) = \
+                    self._insertData1B(data, description)
+            # Step 2: Insert data into datalog (+ hash digests)
+            self._insertData2(dtstamp, DL_data, description,
+                              DL_hash, DL_digests, debug)
+            # Step 3: Get latest block in blockchain (under write lock)
+            (p_ID, p_dtstamp, p_randomstring, p_hash) = \
+                self._insertData3(debug)
+            # Step 4: Prepare data for blockchain insertion
+            (BC_rstr, BC_hash, BC_digests) = self._insertData4(
+                dtstamp, p_ID, p_dtstamp, p_randomstring, p_hash, DL_hash)
+            # Step 5: Insert data into blockchain (+ hash digests)
+            self._insertData5(dtstamp, BC_rstr, BC_hash, BC_digests, p_ID,
+                              p_dtstamp, p_randomstring, p_hash,
+                              DL_hash, debug)
+            # Step 6: Insert event into eventlog (+ datamap)
+            self._insertData6(dtstamp, description,
+                              DL_hash, p_hash, BC_hash)
+        except BaseException:
+            # Roll back every write of this recording; a failed
+            # operation can never be committed accidentally later.
+            if own_transaction:
+                self.conn.rollback()
+            else:
+                self.cur.execute('rollback to savepoint serebo_insert')
+                self.cur.execute('release savepoint serebo_insert')
+            raise
+        # Step 7: Commit (owned) or release savepoint (caller-owned)
+        if own_transaction:
+            self.conn.commit()
+        else:
+            self.cur.execute('release savepoint serebo_insert')
         # Step 8: Return data
         return {'DateTimeStamp': dtstamp,
                 'Data': data,
