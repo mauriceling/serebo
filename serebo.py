@@ -1178,16 +1178,29 @@ def restore(filepath="blackbox_backup.sdb",
     print("")
     print("Restore SEREBO Black Box ...")
     print("")
+    audit_holder = {}
+
+    def verify_restored(temp_path):
+        # SEREBO integrity verification before publication (BB-03-C01):
+        # a tampered-but-SQLite-valid backup is never published at the
+        # destination and never reported as successfully restored.
+        audit = auditIntegrity(temp_path)
+        audit_holder["audit"] = audit
+        if audit["status"] != "PASS":
+            raise bb.BackupError(
+                "restored database failed SEREBO integrity audit "
+                "(%s); destination not created" % audit["status"])
+
     try:
-        (filepath, bbpath) = bb.restore(filepath, bbpath)
+        (filepath, bbpath) = bb.restore(filepath, bbpath,
+                                        verify=verify_restored)
     except bb.BackupError as exc:
         print("ERROR: %s" % exc)
-        return {"Error": str(exc), "check": "restore", "status": "FAIL"}
-    audit = auditIntegrity(bbpath)
+        return {"Error": str(exc), "check": "restore", "status": "FAIL",
+                "Audit": audit_holder.get("audit", {}).get("status")}
     return {"Backup Path": filepath, "Black Box Path": bbpath,
-            "check": "restore",
-            "status": "PASS" if audit["status"] == "PASS" else "FAIL",
-            "Audit": audit["status"]}
+            "check": "restore", "status": "PASS",
+            "Audit": audit_holder["audit"]["status"]}
 
 def dump(dumpfolder=".", prefix="dumpBB", 
          bbpath="serebo_blackbox\\blackbox.sdb"):

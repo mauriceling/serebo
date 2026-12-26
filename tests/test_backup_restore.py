@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import serebo
 import serebo_blackbox as bb
 from tests.test_hash_v2 import make_v1_box
+from serebo_blackbox import serebo_api as api
 
 
 def digest(path):
@@ -140,6 +141,58 @@ class BackupRestoreTest(unittest.TestCase):
         leftovers = [f for f in os.listdir(self.tmp.name)
                      if f.startswith(".serebo-")]
         self.assertEqual(leftovers, [])
+
+    # BB-03-C01-01: concurrent destination creation is not overwritten
+    def test_concurrent_destination_not_overwritten(self):
+        self.make_mixed()
+        original_validate = api._validate_blackbox
+        calls = []
+
+        def racing_validate(path, role):
+            calls.append(role)
+            if role.endswith("result"):
+                # Another process creates the destination just before
+                # publication.
+                with open(self.bak, "w") as handle:
+                    handle.write("concurrent")
+            return original_validate(path, role)
+
+        api._validate_blackbox = racing_validate
+        try:
+            with self.assertRaises(bb.BackupError):
+                bb.backup(self.src, self.bak)
+        finally:
+            api._validate_blackbox = original_validate
+        with open(self.bak) as handle:
+            self.assertEqual(handle.read(), "concurrent")
+        self.assertEqual([f for f in os.listdir(self.tmp.name)
+                          if f.startswith(".serebo-")], [])
+
+    # BB-03-C01-02: public restore verifies SEREBO integrity pre-publish
+    def test_public_restore_tampered_backup_not_published(self):
+        self.make_mixed()
+        bb.backup(self.src, self.bak)
+        conn = sqlite3.connect(self.bak)   # SQLite-valid, SEREBO-tampered
+        conn.execute("update datalog set data='forged' where ID=1")
+        conn.commit(); conn.close()
+        before = digest(self.bak)
+        result = serebo.restore(self.bak, self.dst)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["Audit"], "FAIL")
+        self.assertFalse(os.path.exists(self.dst))
+        self.assertEqual(digest(self.bak), before)   # source preserved
+        self.assertEqual([f for f in os.listdir(self.tmp.name)
+                          if f.startswith(".serebo-")], [])
+
+    def test_public_restore_valid_versions(self):
+        self.make_mixed()
+        bb.backup(self.src, self.bak)
+        result = serebo.restore(self.bak, self.dst)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["Audit"], "PASS")
+        before = digest(self.dst)
+        self.assertEqual(serebo.auditIntegrity(self.dst)["status"], "PASS")
+        self.assertEqual(digest(self.dst), before)   # audit read-only
 
 
 if __name__ == "__main__":

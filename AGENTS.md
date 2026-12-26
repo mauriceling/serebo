@@ -36,15 +36,23 @@ Technical architect / independent reviewer: Colin.
   are validated as Black Boxes (`datalog`/`blockchain` tables plus
   `PRAGMA integrity_check`) before success is reported.
 - Copies are written to a temporary file in the destination
-  directory and published by rename only after verification. Failure
-  raises `BackupError`, cleans up the temporary file, and never
-  reports success.
+  directory and published only after verification, atomically and
+  without clobbering (`os.link`, which fails if the destination
+  exists, including one created concurrently; POSIX and
+  Windows/NTFS). Failure raises `BackupError`, cleans up the
+  temporary file, and never reports success.
 - Existing destinations are never overwritten, for backup or
   restore. To replace a database: restore to a new path, audit it
   (`restore` runs `auditIntegrity` automatically), then move it into
   place manually.
 - Restoration preserves schema, v1/v2 records and historical hashes
   without rewriting; normal insertion works afterwards.
+- Contract distinction (BB-03-C01): `bb.restore()` guarantees SQLite
+  structural validation only. The public `serebo.restore()` (and CLI
+  `restore`) additionally verifies SEREBO integrity via
+  `auditIntegrity` on the restored copy *before* publication; a
+  SQLite-valid but tampered backup fails, is not published at the
+  destination, and is never reported as successfully restored.
 
 ## Constraints
 - No commit, push, merge, tag or pull request without Maurice's

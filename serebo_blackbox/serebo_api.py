@@ -352,11 +352,14 @@ def _validate_blackbox(path, role):
                           % (role, path, "; ".join(integrity)))
 
 
-def _online_copy(source, destination, role):
+def _online_copy(source, destination, role, verify=None):
     """Consistent SQLite online-backup copy; never overwrites.
 
     Writes to a temporary file in the destination directory, verifies
-    it, and publishes by rename only on success. On any failure the
+    it, and publishes atomically without clobbering: os.link() fails
+    if the destination exists (including one created concurrently),
+    on POSIX and Windows/NTFS alike, after which the temporary name
+    is removed. On any failure the
     temporary file is removed and BackupError raised. The source is
     opened read-only and never modified; rollback-journal and WAL
     databases, including with active connections, are supported by
@@ -394,10 +397,14 @@ def _online_copy(source, destination, role):
         finally:
             src.close()
         _validate_blackbox(temp_path, role + " result")
-        if os.path.exists(destination):
+        if verify is not None:
+            verify(temp_path)
+        try:
+            os.link(temp_path, destination)
+        except FileExistsError:
             raise BackupError("%s destination already exists (refusing "
                               "to overwrite): %s" % (role, destination))
-        os.replace(temp_path, destination)
+        os.remove(temp_path)
         temp_path = None
     except BackupError:
         raise
@@ -428,7 +435,7 @@ def backup(bbpath, backuppath):
     return _online_copy(bbpath, backuppath, "Backup")
 
 
-def restore(backuppath, bbpath):
+def restore(backuppath, bbpath, verify=None):
     """!
     Function to restore a SEREBO Black Box backup (SEREBO-BB-03),
     using the same verified online-copy mechanism as backup(). The
@@ -438,11 +445,21 @@ def restore(backuppath, bbpath):
     overwritten; failure raises BackupError. To replace a database,
     restore to a new path, audit it, then move it into place manually.
 
+    Contract distinction (BB-03-C01): this lower-level function
+    guarantees SQLite structural validation only. SEREBO hash-chain
+    verification requires the verify callback, called with the
+    restored temporary path before publication; it must raise
+    BackupError on failure, in which case nothing is published at
+    the destination. The public serebo.restore() supplies
+    auditIntegrity as that callback and is the verified-restoration
+    interface; do not present bb.restore() alone as SEREBO integrity
+    verification.
+
     @param backuppath String: Path to backed-up SEREBO black box.
     @param bbpath String: Path for restored SEREBO black box.
     @return: (absolute backuppath, absolute bbpath)
     """
-    return _online_copy(backuppath, bbpath, "Restore")
+    return _online_copy(backuppath, bbpath, "Restore", verify=verify)
 
 def dumpTable(sdb_object, tableName, fieldNames, outputfile):
     '''!
