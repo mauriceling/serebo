@@ -64,6 +64,24 @@ class AuditIntegrityTest(unittest.TestCase):
         result = serebo.auditIntegrity(self.bbpath)
         self.assertEqual(result["status"], "PASS")
 
+    def test_missing_genesis_block_id_detected(self):
+        # Chain beginning at block ID 2 whose first block otherwise carries
+        # valid genesis parent information must still FAIL (BB-01-C01).
+        self.make_box(2)
+        self.tamper("delete from blockchain where c_ID=1")
+        self.tamper("delete from datalog where ID=1")
+        self.tamper("update blockchain set p_ID=0, p_dtstamp='0', "
+                    "p_randomstring='GenesisBlock:SEREBO_MauriceHTLing', "
+                    "p_hash='TheWord:OmAhHum' where c_ID=2")
+        before = file_digest(self.bbpath)
+        result = serebo.auditBlockchainFlow(self.bbpath)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue(any(f["record_id"] == 2
+                            and "missing genesis block" in f["reason"]
+                            and "first block ID is 2" in f["reason"]
+                            for f in result["failures"]))
+        self.assertEqual(file_digest(self.bbpath), before)
+
     def test_genesis_parent_tamper_detected(self):
         self.make_box(1)
         self.tamper("update blockchain set p_hash='forged' where c_ID=1")

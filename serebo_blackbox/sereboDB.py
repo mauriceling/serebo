@@ -20,7 +20,7 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <http://www.gnu.org/licenses/>.
 '''
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import random
 import os
@@ -63,7 +63,7 @@ class SereboDB(object):
 
         @return: UTC date time stamp string
         '''
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         now = [str(now.year), str(now.month),
                str(now.day), str(now.hour),
                str(now.minute), str(now.second),

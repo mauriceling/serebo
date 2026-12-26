@@ -776,8 +776,12 @@ def auditBlockchainFlow(bbpath="serebo_blackbox\\blackbox.sdb"):
                                        % (list(range(previous + 1, current)),
                                           previous, current)})
 
-    # Genesis block parent information.
+    # Genesis block ID and parent information.
     first = blocks[0]
+    if first["c_ID"] != 1:
+        failures.append({"record_id": first["c_ID"],
+                         "reason": "missing genesis block: first block ID "
+                                   "is %s, expected 1" % first["c_ID"]})
     for field, expected in _GENESIS_PARENT.items():
         actual = first[field]
         if _as_text(actual) != _as_text(expected):
