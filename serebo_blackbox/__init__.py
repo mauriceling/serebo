@@ -38,6 +38,8 @@ from . import ntplib
 from . import serebo_api
 from .serebo_api import absolutePath
 from .serebo_api import backup
+from .serebo_api import restore
+from .serebo_api import BackupError
 from .serebo_api import connectDB
 from .serebo_api import dateTime
 from .serebo_api import dumpTable

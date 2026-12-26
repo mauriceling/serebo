@@ -318,22 +318,131 @@ def gmtime(seconds_since_epoch):
            '00000']
     return ':'.join(now)
 
-def backup(bbpath, backuppath):
-    '''!
-    Function to backup SEREBO Black Box.
+class BackupError(Exception):
+    """Backup or restoration failed; no success is reported."""
 
-    @param backuppath String: Path for backed-up SEREBO black box. 
+
+def _validate_blackbox(path, role):
+    """Raise BackupError unless path is a readable Black Box database."""
+    import sqlite3
+    from urllib.request import pathname2url
+    if not os.path.isfile(path):
+        raise BackupError("%s not found: %s" % (role, path))
+    try:
+        conn = sqlite3.connect(
+            "file:%s?mode=ro" % pathname2url(os.path.abspath(path)),
+            uri=True)
+        try:
+            tables = {row[0] for row in conn.execute(
+                "select name from sqlite_master where type='table'")}
+            integrity = [row[0] for row in
+                         conn.execute("pragma integrity_check")]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise BackupError("%s is not a readable SQLite database: %s (%s)"
+                          % (role, path, exc))
+    missing = {"datalog", "blockchain"} - tables
+    if missing:
+        raise BackupError("%s is not a SEREBO Black Box (missing "
+                          "table(s): %s): %s"
+                          % (role, ", ".join(sorted(missing)), path))
+    if integrity != ["ok"]:
+        raise BackupError("%s failed SQLite integrity_check: %s (%s)"
+                          % (role, path, "; ".join(integrity)))
+
+
+def _online_copy(source, destination, role):
+    """Consistent SQLite online-backup copy; never overwrites.
+
+    Writes to a temporary file in the destination directory, verifies
+    it, and publishes by rename only on success. On any failure the
+    temporary file is removed and BackupError raised. The source is
+    opened read-only and never modified; rollback-journal and WAL
+    databases, including with active connections, are supported by
+    sqlite3.Connection.backup().
+    """
+    import sqlite3
+    import tempfile
+    from urllib.request import pathname2url
+    source = absolutePath(source)
+    destination = absolutePath(destination)
+    if os.path.abspath(source) == os.path.abspath(destination):
+        raise BackupError("%s destination is the source database: %s"
+                          % (role, destination))
+    _validate_blackbox(source, role + " source")
+    if os.path.exists(destination):
+        raise BackupError("%s destination already exists (refusing to "
+                          "overwrite): %s" % (role, destination))
+    dest_dir = os.path.dirname(os.path.abspath(destination)) or "."
+    if not os.path.isdir(dest_dir):
+        raise BackupError("%s destination directory does not exist: %s"
+                          % (role, dest_dir))
+    fd, temp_path = tempfile.mkstemp(prefix=".serebo-", suffix=".tmp",
+                                     dir=dest_dir)
+    os.close(fd)
+    try:
+        src = sqlite3.connect(
+            "file:%s?mode=ro" % pathname2url(os.path.abspath(source)),
+            uri=True)
+        try:
+            dst = sqlite3.connect(temp_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        _validate_blackbox(temp_path, role + " result")
+        if os.path.exists(destination):
+            raise BackupError("%s destination already exists (refusing "
+                              "to overwrite): %s" % (role, destination))
+        os.replace(temp_path, destination)
+        temp_path = None
+    except BackupError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise BackupError("%s failed: %s" % (role, exc))
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+    return (str(source), str(destination))
+
+
+def backup(bbpath, backuppath):
+    """!
+    Function to backup SEREBO Black Box using SQLite's online backup
+    API (SEREBO-BB-03). Transactionally consistent for rollback-journal
+    and WAL databases, including with active connections. The source
+    is opened read-only and unmodified; an existing destination is
+    never overwritten; failure raises BackupError and leaves no
+    partial backup presented as valid.
+
     @param bbpath String: Path to SEREBO black box.
+    @param backuppath String: Path for backed-up SEREBO black box.
     @return: (absolute bbpath, absolute backuppath)
-    '''
-    import shutil
-    bbpath = absolutePath(bbpath)
-    backuppath = absolutePath(backuppath)
-    db = connectDB(bbpath)
-    db.cur.execute('begin immediate')
-    shutil.copyfile(bbpath, backuppath)
-    db.conn.rollback()
-    return (str(bbpath), str(backuppath))
+    """
+    return _online_copy(bbpath, backuppath, "Backup")
+
+
+def restore(backuppath, bbpath):
+    """!
+    Function to restore a SEREBO Black Box backup (SEREBO-BB-03),
+    using the same verified online-copy mechanism as backup(). The
+    backup is validated as a Black Box before copying and the result
+    verified after; schema, v1/v2 records and historical hashes are
+    preserved without rewriting. An existing destination is never
+    overwritten; failure raises BackupError. To replace a database,
+    restore to a new path, audit it, then move it into place manually.
+
+    @param backuppath String: Path to backed-up SEREBO black box.
+    @param bbpath String: Path for restored SEREBO black box.
+    @return: (absolute backuppath, absolute bbpath)
+    """
+    return _online_copy(backuppath, bbpath, "Restore")
 
 def dumpTable(sdb_object, tableName, fieldNames, outputfile):
     '''!

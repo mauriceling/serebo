@@ -1155,18 +1155,39 @@ def backup(filepath="blackbox_backup.sdb",
     print("")
     print("Backup SEREBO Black Box ...")
     print("")
-    if filepath != bbpath:
+    try:
         (bbpath, filepath) = bb.backup(bbpath, filepath)
-        rdat = {"Black Box Path": bbpath,
-                "Backup Path": filepath}
-        return rdat
-    else:
-        print("Backup path cannot be the same as SEREBO Black Box path")
-        bbpath = bb.absolutePath(bbpath)
-        filepath = bb.absolutePath(filepath)
-        rdat = {"Black Box Path": bbpath,
-                "Backup Path": filepath}
-        return rdat
+    except bb.BackupError as exc:
+        print("ERROR: %s" % exc)
+        return {"Error": str(exc), "check": "backup", "status": "FAIL"}
+    return {"Black Box Path": bbpath, "Backup Path": filepath}
+
+
+def restore(filepath="blackbox_backup.sdb",
+            bbpath="serebo_blackbox\\blackbox.sdb"):
+    """!
+    Function to restore a SEREBO Black Box backup - This does not insert a record into SEREBO Black Box. The destination must not already exist; the restored database is audited and the audit result reported.
+
+    Usage:
+
+        python serebo.py restore --filepath=<path of backed-up SEREBO black box> --bbpath=<path for restored SEREBO black box>
+
+    @param filepath String: Path of backed-up SEREBO black box. Default = "blackbox_backup.sdb"
+    @param bbpath String: Path for restored SEREBO black box. Default = "serebo_blackbox\\blackbox.sdb".
+    """
+    print("")
+    print("Restore SEREBO Black Box ...")
+    print("")
+    try:
+        (filepath, bbpath) = bb.restore(filepath, bbpath)
+    except bb.BackupError as exc:
+        print("ERROR: %s" % exc)
+        return {"Error": str(exc), "check": "restore", "status": "FAIL"}
+    audit = auditIntegrity(bbpath)
+    return {"Backup Path": filepath, "Black Box Path": bbpath,
+            "check": "restore",
+            "status": "PASS" if audit["status"] == "PASS" else "FAIL",
+            "Audit": audit["status"]}
 
 def dump(dumpfolder=".", prefix="dumpBB", 
          bbpath="serebo_blackbox\\blackbox.sdb"):
@@ -1244,6 +1265,7 @@ if __name__ == "__main__":
     elif args.command.lower() == "audit_datahash": result = auditDatahash(args.bbpath)
     elif args.command.lower() == "audit_integrity": result = auditIntegrity(args.bbpath)
     elif args.command.lower() == "backup": result = backup(args.filepath, args.bbpath)
+    elif args.command.lower() == "restore": result = restore(args.filepath, args.bbpath)
     elif args.command.lower() == "checkhash": result = checkHash(args.filepath, args.bbpath)
     elif args.command.lower() == "dump": result = dump(args.dumpfolder, args.prefix, args.bbpath)
     elif args.command.lower() == "dumphash": result = dumpHash(args.filepath, args.bbpath)
@@ -1275,6 +1297,10 @@ if __name__ == "__main__":
     # Results Display
     if isinstance(result, dict) and result.get("check", "").startswith("audit_"):
         sys.exit(0 if result.get("status") == "PASS" else 1)
+    if isinstance(result, dict) and result.get("check") in ("backup", "restore"):
+        for key in result:
+            print("%s: %s" % (str(key), str(result[key])))
+        sys.exit(0 if result.get("status") != "FAIL" else 1)
     for key in result: 
         try:
             print("%s: %s" % (str(key), str(result[key])))
