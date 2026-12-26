@@ -464,7 +464,8 @@ def searchFile(filepath, bbpath="serebo_blackbox\\blackbox.sdb"):
 #
 # Hash versions (SEREBO-BB-02): version 1 is the original construction,
 # verified exactly as before; version 2 is SHA-256 over length-prefixed,
-# domain-separated fields (see SereboDB.hash_v2). The stored
+# domain-separated fields, all 12 v1 algorithms (BB-02R; see
+# SereboDB.digests_v2). The stored
 # hash_version column selects verification; databases predating the
 # column are read as version 1 without modification. A PASS over
 # version 1 records does not imply version 2 guarantees for them.
@@ -564,6 +565,61 @@ def _as_text(value):
     return str(value)
 
 
+def _fetch_digests(db, owner_table):
+    """Stored v2 digests: {owner_id: {algorithm: digest}} ({} if absent)."""
+    tables = {row[0] for row in db.cur.execute(
+        "select name from sqlite_master where type='table'")}
+    if "hash_digests" not in tables:
+        return {}
+    digests = {}
+    for owner_id, algorithm, digest in db.cur.execute(
+            "select owner_id, algorithm, digest from hash_digests "
+            "where owner_table=?", (owner_table,)):
+        digests.setdefault(owner_id, {})[algorithm] = digest
+    return digests
+
+
+def _verify_v2_digests(record_id, expected, stored_digests, representation):
+    """Verify all 12 v2 digests; return a list of failure dicts.
+
+    Every expected algorithm must be present, correctly formatted
+    (lowercase hex of the algorithm's digest size) and equal to the
+    independently recomputed digest; the canonical representation must
+    match the stored digests. One bad digest fails the record.
+    """
+    failures = []
+    for algorithm, expected_digest in expected.items():
+        stored = stored_digests.get(algorithm)
+        if stored is None:
+            failures.append({"record_id": record_id, "algorithm": algorithm,
+                             "reason": "missing %s digest (expected %s)"
+                                       % (algorithm, expected_digest)})
+        elif not isinstance(stored, str) or len(stored) != len(expected_digest) \
+                or any(c not in "0123456789abcdef" for c in stored):
+            failures.append({"record_id": record_id, "algorithm": algorithm,
+                             "reason": "malformed %s digest: stored %r, "
+                                       "expected %s"
+                                       % (algorithm, stored, expected_digest)})
+        elif stored != expected_digest:
+            failures.append({"record_id": record_id, "algorithm": algorithm,
+                             "reason": "%s digest mismatch: stored %s, "
+                                       "expected %s"
+                                       % (algorithm, stored, expected_digest)})
+    for algorithm in sorted(set(stored_digests) - set(expected)):
+        failures.append({"record_id": record_id, "algorithm": algorithm,
+                         "reason": "unsupported digest algorithm: %s"
+                                   % algorithm})
+    if not failures:
+        canonical = "v2:" + ";".join(
+            "%s=%s" % (name, stored_digests[name]) for name in expected)
+        if representation != canonical:
+            failures.append({"record_id": record_id,
+                             "reason": "hash representation does not match "
+                                       "stored digests: stored %s, "
+                                       "expected %s"
+                                       % (representation, canonical)})
+    return failures
+
 def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
     """Verify every datalog record hash (read-only, v1 and v2)."""
     check = "audit_datahash"
@@ -581,6 +637,7 @@ def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
         return error
     failures = []
     versions = []
+    stored_digests = _fetch_digests(db, "datalog")
     for row in rows:
         record_id, dtstamp, data, description, stored, version = row
         versions.append(version)
@@ -595,18 +652,20 @@ def auditDatahash(bbpath="serebo_blackbox\\blackbox.sdb"):
             computed = db.hash(bytes(dtstamp, "utf-8")
                                + bytes(data, "utf-8")
                                + bytes(description, "utf-8"))
+            if computed != stored:
+                failures.append({"record_id": record_id,
+                                 "reason": "datalog hash mismatch (v1): "
+                                           "stored %s, computed %s"
+                                           % (stored, computed)})
         elif version == 2:
-            computed = db.datalog_hash_v2(dtstamp, data, description)
+            expected = db.datalog_digests_v2(dtstamp, data, description)
+            failures.extend(_verify_v2_digests(
+                record_id, expected, stored_digests.get(record_id, {}),
+                stored))
         else:
             failures.append({"record_id": record_id,
                              "reason": "unsupported hash version: %r"
                                        % (version,)})
-            continue
-        if computed != stored:
-            failures.append({"record_id": record_id,
-                             "reason": "datalog hash mismatch (v%s): "
-                                       "stored %s, computed %s"
-                                       % (version, stored, computed)})
     db.conn.close()
     status = "FAIL" if failures else "PASS"
     result = _audit_result(
@@ -746,6 +805,7 @@ def auditBlockchainHash(bbpath="serebo_blackbox\\blackbox.sdb"):
         return error
     failures = []
     versions = []
+    stored_digests = _fetch_digests(db, "blockchain")
     for row in rows:
         c_id = row[0]
         version = row[9]
@@ -761,20 +821,21 @@ def auditBlockchainHash(bbpath="serebo_blackbox\\blackbox.sdb"):
         if version == 1:
             hashdata = "".join([p_dtstamp, p_randomstring, p_hash, data])
             computed = db.hash(bytes(hashdata, "utf-8"))
+            if computed != c_hash:
+                failures.append({"record_id": c_id,
+                                 "reason": "block hash mismatch (v1): "
+                                           "stored %s, computed %s"
+                                           % (c_hash, computed)})
         elif version == 2:
-            computed = db.block_hash_v2(c_dtstamp, c_randomstring, p_id,
-                                        p_dtstamp, p_randomstring, p_hash,
-                                        data)
+            expected = db.block_digests_v2(c_dtstamp, c_randomstring, p_id,
+                                           p_dtstamp, p_randomstring,
+                                           p_hash, data)
+            failures.extend(_verify_v2_digests(
+                c_id, expected, stored_digests.get(c_id, {}), c_hash))
         else:
             failures.append({"record_id": c_id,
                              "reason": "unsupported hash version: %r"
                                        % (version,)})
-            continue
-        if computed != c_hash:
-            failures.append({"record_id": c_id,
-                             "reason": "block hash mismatch (v%s): "
-                                       "stored %s, computed %s"
-                                       % (version, c_hash, computed)})
     db.conn.close()
     status = "FAIL" if failures else "PASS"
     result = _audit_result(

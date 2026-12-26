@@ -114,24 +114,28 @@ class SereboDB(object):
              hashlib.blake2s(data).hexdigest()]
         return ':'.join(x)
 
-    # -- Version 2 hash construction (SEREBO-BB-02) ----------------------
-    # Stored format: "v2:sha256:<64 lowercase hex chars>".
-    # Serialization (sufficient for independent reimplementation):
-    #   SHA-256 over the byte sequence:
-    #     b"SEREBO-BB-HASH-V2\x00"                      (domain prefix)
-    #     field(kind)     where kind is "datalog" or "blockchain"
-    #     field(f1) field(f2) ... field(fn)            (in defined order)
-    #   field(x) = len(utf8(x)) as unsigned 64-bit big-endian, followed
-    #   by utf8(x). Length-prefixing makes field boundaries unambiguous.
-    #   Null fields are invalid and raise ValueError; integers are
-    #   encoded as their decimal string. Datalog field order:
-    #   (dtstamp, data, description). Blockchain field order:
-    #   (c_dtstamp, c_randomstring, p_ID, p_dtstamp, p_randomstring,
-    #    p_hash, data_hash). The block's own c_ID is deliberately not
-    #   bound: it is assigned by SQLite autoincrement at insert time,
-    #   so binding it would create an insertion-order dependency and
-    #   could not be computed before insertion. Parent reference (p_ID)
-    #   is bound instead, preserving the existing linkage mechanism.
+    # -- Version 2 hash construction (SEREBO-BB-02, revised BB-02R) -----
+    # V2 retains v1's 12 algorithms, applied independently to a canonical
+    # input: b"SEREBO-BB-HASH-V2\x00" || field(kind) || field(f1) ...
+    # where kind is "datalog" or "blockchain" (domain separation) and
+    # field(x) is len(utf8(x)) as unsigned 64-bit big-endian followed by
+    # utf8(x); integers encode as decimal strings, null fields raise
+    # ValueError. Datalog field order: (dtstamp, data, description).
+    # Blockchain field order: (c_dtstamp, c_randomstring, p_ID,
+    # p_dtstamp, p_randomstring, p_hash, data_hash), where p_hash and
+    # data_hash are canonical hash representations (below); genesis
+    # parent values are the existing genesis constants. The block's own
+    # c_ID is deliberately not bound (autoincrement insertion-order
+    # dependency); p_ID is bound instead.
+    # Digests are stored separately, labelled by algorithm, in the
+    # hash_digests table. The canonical representation stored in the
+    # legacy hash columns is "v2:md5=<hex>;sha1=<hex>;...;blake2s=<hex>"
+    # in V2_ALGORITHMS order; audits verify all 12 stored digests and
+    # that the representation matches them.
+    V2_ALGORITHMS = ('md5', 'sha1', 'sha224', 'sha3_224', 'sha256',
+                     'sha3_256', 'sha384', 'sha3_384', 'sha512',
+                     'sha3_512', 'blake2b', 'blake2s')
+
     @staticmethod
     def _v2_field(value):
         if value is None:
@@ -140,24 +144,33 @@ class SereboDB(object):
         return len(raw).to_bytes(8, 'big') + raw
 
     @classmethod
-    def hash_v2(cls, kind, fields):
-        digest = hashlib.sha256()
-        digest.update(b'SEREBO-BB-HASH-V2\x00')
-        digest.update(cls._v2_field(kind))
-        for value in fields:
-            digest.update(cls._v2_field(value))
-        return 'v2:sha256:' + digest.hexdigest()
+    def canonical_v2_input(cls, kind, fields):
+        parts = [b'SEREBO-BB-HASH-V2\x00', cls._v2_field(kind)]
+        parts.extend(cls._v2_field(value) for value in fields)
+        return b''.join(parts)
 
     @classmethod
-    def datalog_hash_v2(cls, dtstamp, data, description):
-        return cls.hash_v2('datalog', [dtstamp, data, description])
+    def digests_v2(cls, kind, fields):
+        """All 12 labelled digests of the canonical v2 input."""
+        canonical = cls.canonical_v2_input(kind, fields)
+        return {name: hashlib.new(name, canonical).hexdigest()
+                for name in cls.V2_ALGORITHMS}
 
     @classmethod
-    def block_hash_v2(cls, c_dtstamp, c_randomstring, p_ID, p_dtstamp,
-                      p_randomstring, p_hash, data_hash):
-        return cls.hash_v2('blockchain',
-                           [c_dtstamp, c_randomstring, p_ID, p_dtstamp,
-                            p_randomstring, p_hash, data_hash])
+    def representation_v2(cls, digests):
+        return 'v2:' + ';'.join('%s=%s' % (name, digests[name])
+                                for name in cls.V2_ALGORITHMS)
+
+    @classmethod
+    def datalog_digests_v2(cls, dtstamp, data, description):
+        return cls.digests_v2('datalog', [dtstamp, data, description])
+
+    @classmethod
+    def block_digests_v2(cls, c_dtstamp, c_randomstring, p_ID, p_dtstamp,
+                         p_randomstring, p_hash, data_hash):
+        return cls.digests_v2('blockchain',
+                              [c_dtstamp, c_randomstring, p_ID, p_dtstamp,
+                               p_randomstring, p_hash, data_hash])
 
     def _createTables(self):
         '''!
@@ -220,6 +233,13 @@ class SereboDB(object):
             p_hash text not null,
             data text not null,
             hash_version integer not null default 1);'''
+        sql_hash_digests_create = '''
+        create table if not exists hash_digests (
+            owner_table text not null,
+            owner_id integer not null,
+            algorithm text not null,
+            digest text not null,
+            primary key (owner_table, owner_id, algorithm));'''
         # Event log table
         sql_eventlog_create1 = '''
         create table if not exists eventlog (
@@ -243,6 +263,7 @@ class SereboDB(object):
                    sql_datalog_create,
                    sql_datalog_unique,
                    sql_blockchain_create,
+                   sql_hash_digests_create,
                    sql_eventlog_create1,
                    sql_eventlog_create2]
         for statement in sqlstmt:
@@ -285,8 +306,9 @@ class SereboDB(object):
         else:
             description = str(description) + ':' + \
                           self.randomString(10)
-        DL_hash = self.datalog_hash_v2(dtstamp, DL_data, description)
-        return (dtstamp, DL_data, description, DL_hash)
+        DL_digests = self.datalog_digests_v2(dtstamp, DL_data, description)
+        DL_hash = self.representation_v2(DL_digests)
+        return (dtstamp, DL_data, description, DL_hash, DL_digests)
 
     def _insertData1B(self, data, description):
         '''!
@@ -305,11 +327,12 @@ class SereboDB(object):
         dtstamp = self.dtStamp()
         DL_data = str(data)
         description = str(description)
-        DL_hash = self.datalog_hash_v2(dtstamp, DL_data, description)
-        return (dtstamp, DL_data, description, DL_hash)
+        DL_digests = self.datalog_digests_v2(dtstamp, DL_data, description)
+        DL_hash = self.representation_v2(DL_digests)
+        return (dtstamp, DL_data, description, DL_hash, DL_digests)
 
     def _insertData2(self, dtstamp, DL_data, description, 
-                     DL_hash, debug):
+                     DL_hash, DL_digests, debug):
         '''!
         Private method - Step 2 of insert data into SEREBO black box. 
         Called by insertData method. Step 2 inserts the results from 
@@ -320,6 +343,12 @@ class SereboDB(object):
         sqldata = (str(dtstamp), str(DL_hash), str(DL_data), 
                    str(description))
         self.cur.execute(sqlstmt, sqldata)
+        record_id = self.cur.lastrowid
+        self.cur.executemany(
+            'insert into hash_digests (owner_table, owner_id, algorithm, '
+            'digest) values (?,?,?,?)',
+            [('datalog', record_id, name, DL_digests[name])
+             for name in self.V2_ALGORITHMS])
         if debug:
             print('Step 1&2: Inserted Data into Data Log ...')
             print('Date Time Stamp: %s' % dtstamp)
@@ -367,11 +396,13 @@ class SereboDB(object):
         possibilities) for the current block.
         '''
         BC_rstr = self.randomString(32)
-        BC_hash = self.block_hash_v2(dtstamp, BC_rstr, p_ID, p_dtstamp,
-                                     p_randomstring, p_hash, DL_hash)
-        return (BC_rstr, BC_hash)
+        BC_digests = self.block_digests_v2(dtstamp, BC_rstr, p_ID,
+                                           p_dtstamp, p_randomstring,
+                                           p_hash, DL_hash)
+        BC_hash = self.representation_v2(BC_digests)
+        return (BC_rstr, BC_hash, BC_digests)
 
-    def _insertData5(self, dtstamp, BC_rstr, BC_hash, p_ID,
+    def _insertData5(self, dtstamp, BC_rstr, BC_hash, BC_digests, p_ID,
                    p_dtstamp, p_randomstring, p_hash, 
                    DL_hash, debug):
         '''!
@@ -386,6 +417,12 @@ class SereboDB(object):
             c_randomstring, c_hash, p_ID, p_dtstamp, p_randomstring, 
             p_hash, data, hash_version) values (?,?,?,?,?,?,?,?,2)'''
         self.cur.execute(sqlstmt, sqldata)
+        block_id = self.cur.lastrowid
+        self.cur.executemany(
+            'insert into hash_digests (owner_table, owner_id, algorithm, '
+            'digest) values (?,?,?,?)',
+            [('blockchain', block_id, name, BC_digests[name])
+             for name in self.V2_ALGORITHMS])
         if debug:
             print('Step 5: Insert Data into Blockchain (New Block) ...')
             print('Random String: %s' % BC_rstr)
@@ -450,27 +487,27 @@ class SereboDB(object):
         '''
         # Step 1: Preparing data
         if mode.lower() == 'text':
-            (dtstamp, DL_data, description, DL_hash) = \
+            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
                 self._insertData1A(data, description)
         elif mode.lower() == 'file':
-            (dtstamp, DL_data, description, DL_hash) = \
+            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
                 self._insertData1B(data, description)
         elif mode.lower() == 'ftext':
-            (dtstamp, DL_data, description, DL_hash) = \
+            (dtstamp, DL_data, description, DL_hash, DL_digests) = \
                 self._insertData1B(data, description)
         # Step 2: Insert data into datalog
         self._insertData2(dtstamp, DL_data, description, 
-                          DL_hash, debug)
+                          DL_hash, DL_digests, debug)
         # Step 3: Get latest block in blockchain
         (p_ID, p_dtstamp, p_randomstring, p_hash) = \
             self._insertData3(debug)
         # Step 4: Prepare data for blockchain insertion
-        (BC_rstr, BC_hash) = self._insertData4(dtstamp, p_ID, p_dtstamp,
+        (BC_rstr, BC_hash, BC_digests) = self._insertData4(dtstamp, p_ID, p_dtstamp,
                                                p_randomstring, 
                                                p_hash, 
                                                DL_hash)
         # Step 5: Insert data into blockchain
-        self._insertData5(dtstamp, BC_rstr, BC_hash, p_ID,
+        self._insertData5(dtstamp, BC_rstr, BC_hash, BC_digests, p_ID,
                           p_dtstamp, p_randomstring, p_hash, 
                           DL_hash, debug)
         # Step 6: Insert event into eventlog

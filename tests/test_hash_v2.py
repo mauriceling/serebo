@@ -78,23 +78,27 @@ class HashV2Test(unittest.TestCase):
 
     # 1-2: determinism, domain separation, field boundaries
     def test_v2_deterministic_and_domain_separated(self):
-        a = SereboDB.datalog_hash_v2("t", "data", "desc")
-        self.assertEqual(a, SereboDB.datalog_hash_v2("t", "data", "desc"))
-        self.assertTrue(a.startswith("v2:sha256:"))
-        self.assertEqual(len(a), len("v2:sha256:") + 64)
-        block = SereboDB.block_hash_v2("t", "data", "desc", "x", "y", "z", "w")
+        a = SereboDB.datalog_digests_v2("t", "data", "desc")
+        self.assertEqual(a, SereboDB.datalog_digests_v2("t", "data", "desc"))
+        self.assertEqual(list(a), list(SereboDB.V2_ALGORITHMS))
+        self.assertEqual(len(a), 12)
+        block = SereboDB.block_digests_v2("t", "data", "desc", "x", "y",
+                                          "z", "w")
         self.assertNotEqual(a, block)
+        representation = SereboDB.representation_v2(a)
+        self.assertTrue(representation.startswith("v2:md5="))
+        self.assertIn(";sha256=" + a["sha256"] + ";", representation)
 
     def test_v2_field_boundary_ambiguity(self):
         # Same concatenation, different field splits -> different hashes.
-        self.assertNotEqual(SereboDB.datalog_hash_v2("t", "ab", "c"),
-                            SereboDB.datalog_hash_v2("t", "a", "bc"))
-        self.assertNotEqual(SereboDB.datalog_hash_v2("ta", "b", "c"),
-                            SereboDB.datalog_hash_v2("t", "ab", "c"))
+        self.assertNotEqual(SereboDB.datalog_digests_v2("t", "ab", "c"),
+                            SereboDB.datalog_digests_v2("t", "a", "bc"))
+        self.assertNotEqual(SereboDB.datalog_digests_v2("ta", "b", "c"),
+                            SereboDB.datalog_digests_v2("t", "ab", "c"))
 
     def test_v2_null_field_rejected(self):
         with self.assertRaises(ValueError):
-            SereboDB.datalog_hash_v2("t", None, "desc")
+            SereboDB.datalog_digests_v2("t", None, "desc")
 
     # 3: each datalog field modification detected
     def test_v2_datalog_field_modifications(self):
@@ -135,8 +139,16 @@ class HashV2Test(unittest.TestCase):
             "select hash_version from datalog")], [2, 2])
         self.assertEqual([r[0] for r in conn.execute(
             "select hash_version from blockchain")], [2, 2])
-        self.assertTrue(all(r[0].startswith("v2:sha256:") for r in
+        self.assertTrue(all(r[0].startswith("v2:md5=") for r in
                             conn.execute("select hash from datalog")))
+        # All 12 labelled digests persisted separately for each record.
+        for owner in ("datalog", "blockchain"):
+            rows = conn.execute(
+                "select owner_id, algorithm from hash_digests "
+                "where owner_table=?", (owner,)).fetchall()
+            self.assertEqual(len(rows), 24)
+            self.assertEqual({r[1] for r in rows},
+                             set(SereboDB.V2_ALGORITHMS))
         conn.close()
         result = serebo.auditIntegrity(self.bbpath)
         self.assertEqual(result["status"], "PASS")
@@ -196,6 +208,58 @@ class HashV2Test(unittest.TestCase):
                          "FAIL")
         self.assertEqual(serebo.auditBlockchainFlow(self.bbpath)["status"],
                          "FAIL")
+
+    # BB-02R: every algorithm verified; 11 valid + 1 invalid must FAIL
+    def test_each_digest_tamper_missing_malformed(self):
+        for algorithm in SereboDB.V2_ALGORITHMS:
+            for action in ("tamper", "missing", "malformed"):
+                with self.subTest(algorithm=algorithm, action=action):
+                    self.make_v2_box(1)
+                    if action == "tamper":
+                        self.tamper(
+                            "update hash_digests set digest=? where "
+                            "owner_table='datalog' and algorithm=?",
+                            ("0" * 32 if algorithm == "md5" else
+                             self._wrong_digest(algorithm), algorithm))
+                    elif action == "missing":
+                        self.tamper(
+                            "delete from hash_digests where "
+                            "owner_table='datalog' and algorithm=?",
+                            (algorithm,))
+                    else:
+                        self.tamper(
+                            "update hash_digests set digest='not-hex!' "
+                            "where owner_table='datalog' and algorithm=?",
+                            (algorithm,))
+                    result = serebo.auditDatahash(self.bbpath)
+                    self.assertEqual(result["status"], "FAIL")
+                    self.assertTrue(any(
+                        f.get("algorithm") == algorithm
+                        for f in result["failures"]), result["failures"])
+                    os.remove(self.bbpath)
+
+    def _wrong_digest(self, algorithm):
+        conn = sqlite3.connect(self.bbpath)
+        stored = conn.execute(
+            "select digest from hash_digests where owner_table='datalog' "
+            "and algorithm=?", (algorithm,)).fetchone()[0]
+        conn.close()
+        return ("0" if stored[0] != "0" else "1") + stored[1:]
+
+    def test_block_digest_tamper_detected(self):
+        self.make_v2_box(1)
+        self.tamper("update hash_digests set digest=? where "
+                    "owner_table='blockchain' and algorithm='blake2s'",
+                    ("f" * 64,))
+        result = serebo.auditBlockchainHash(self.bbpath)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue(any(f.get("algorithm") == "blake2s"
+                            for f in result["failures"]))
+
+    def test_representation_mismatch_detected(self):
+        self.make_v2_box(1)
+        self.tamper("update datalog set hash='v2:md5=deadbeef' where ID=1")
+        self.assertEqual(serebo.auditDatahash(self.bbpath)["status"], "FAIL")
 
 
 if __name__ == "__main__":

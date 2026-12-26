@@ -96,7 +96,9 @@ class AuditIntegrityTest(unittest.TestCase):
         self.tamper("update datalog set data='forged' where ID=2")
         result = serebo.auditDatahash(self.bbpath)
         self.assertEqual(result["status"], "FAIL")
-        self.assertEqual([f["record_id"] for f in result["failures"]], [2])
+        # BB-02R: one failure per algorithm for the tampered record.
+        self.assertEqual({f["record_id"] for f in result["failures"]}, {2})
+        self.assertEqual(len(result["failures"]), 12)
 
     def test_modified_datalog_hash(self):
         self.make_box(3)
@@ -144,7 +146,9 @@ class AuditIntegrityTest(unittest.TestCase):
         self.tamper("update blockchain set c_hash='00:11' where c_ID=2")
         result = serebo.auditBlockchainHash(self.bbpath)
         self.assertEqual(result["status"], "FAIL")
-        self.assertEqual([f["record_id"] for f in result["failures"]], [2])
+        # BB-02R: representation tamper is one failure; digests intact.
+        self.assertEqual({f["record_id"] for f in result["failures"]}, {2})
+        self.assertEqual(len(result["failures"]), 1)
 
     def test_modified_parent_reference(self):
         self.make_box(3)
